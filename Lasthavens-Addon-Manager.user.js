@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Lasthavens Addon Manager – Android
 // @namespace    lasthavens-addon-manager-userscript
-// @version      0.3.1
+// @version      0.3.2
 // @description  Import vlastních addonů pro webový klient Lasthavens 3.3.5a.
 // @match        https://lasthavens.com/play*
 // @run-at       document-start
@@ -10,6 +10,9 @@
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
 // @require      https://cdn.jsdelivr.net/npm/fflate@0.8.2/umd/index.js
+// @homepageURL  https://github.com/Kamdar-Wolf/Script
+// @updateURL    https://raw.githubusercontent.com/Kamdar-Wolf/Script/main/Lasthavens-Addon-Manager.user.js
+// @downloadURL  https://raw.githubusercontent.com/Kamdar-Wolf/Script/main/Lasthavens-Addon-Manager.user.js
 // @noframes
 // @license      MIT
 // ==/UserScript==
