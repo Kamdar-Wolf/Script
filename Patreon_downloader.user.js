@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Patreon Downloader & Offline Gallery
 // @namespace    https://patreon.com/
-// @version      2.2.0
+// @version      2.2.1
 // @description  Stahuje posty, plná rozlišení obrázků, přílohy a vytváří offline HTML galerii s moderním lightboxem ve stylu Patreonu.
 // @author       Kamdar
 // @match        https://www.patreon.com/*
@@ -218,6 +218,8 @@
             const result=await writeDisk(path,blob);
             run.bytes+=blob.size;return {ok:true,...result};
         }
+        const blocked=blockedDownloadResult(path);
+        if(blocked)return blocked;
         let result={ok:false,error:'Uložení binárního souboru selhalo'};
         // Malé soubory: data URL je kompatibilnější s Firefoxem/Violentmonkey než blob URL.
         // Zachováme původní příponu i bajty, bez druhého stahování z Patreonu.
@@ -226,6 +228,7 @@
             try{
                 result=await downloadFileGM(await blobDataUrl(binary),path);
                 if(result.ok){run.bytes+=blob.size;return {...result,size:blob.size};}
+                if(result.permanent)return result;
                 addLog('Uložení přes data URL selhalo: '+result.error+'; zkouším Blob.','warn');
             }catch(e){addLog('Převod data URL: '+transferError(e),'warn');}
         }
@@ -234,6 +237,7 @@
         try{
             result=await downloadFileGM(objectUrl,path);
             if(result.ok){run.bytes+=blob.size;return {...result,size:blob.size};}
+            if(result.permanent)return result;
             if(originalUrl&&!STATE.shouldStop){
                 addLog('Uložení přes Blob selhalo: '+result.error+'; zkouším přímý přenos.','warn');
                 return await downloadFileGM(originalUrl,path);
@@ -271,6 +275,7 @@
         }
     }
     async function transferAttachment(att,path){
+        if(!rootHandle){const blocked=blockedDownloadResult(path);if(blocked)return blocked;}
         const urls=[...new Set([att.fallback,att.url,...(att.candidates||[])].filter(Boolean))];
         let last='Žádná dostupná varianta přílohy';
         for(let attempt=0;attempt<=settings.retries;attempt++){
@@ -282,12 +287,14 @@
                     await verifyAttachmentBlob(res.response,att.name,res.responseHeaders||'');
                     const result=await saveBlobOrGM(res.response,path,null);
                     if(result.ok){addLog('Příloha uložena: '+att.name+' ('+res.response.size+' B; '+label+').','success');return {...result,url};}
+                    if(result.permanent)return result;
                     last=result.error||'Uložení souboru selhalo';
                     addLog('Příloha '+att.name+' ('+label+'): '+last,'warn');
                     // Binary data was validated; last resort direct download from the same authorized URL.
                     if(!rootHandle&&!STATE.shouldStop){
                         const direct=await downloadFileGM(url,path);
                         if(direct.ok)return {...direct,url};
+                        if(direct.permanent)return direct;
                         last=direct.error||last;
                     }
                 }catch(e){last=e.message;addLog('Příloha '+att.name+' ('+label+'): '+last,'warn');}
@@ -311,6 +318,7 @@
                     }
                     const result=await downloadFileGM(url,path);
                     if (result.ok) return {...result,url};
+                    if (result.permanent) return result;
                 } catch(e) { addLog('Přenos: '+e.message,'warn'); }
             }
             if (attempt<settings.retries && !STATE.shouldStop) {run.retries++;await sleep(1000*2**attempt);}
@@ -833,7 +841,7 @@
                     <button class="pdl-btn pdl-btn-secondary" id="pdl-log-copy">Kopírovat log</button>
                 </div>
                 <div class="pdl-logs" id="pdl-logs">
-                    <div class="pdl-log-line pdl-log-info">[Systém] Skript připraven (v2.2.0). Klikněte na Spustit.</div>
+                    <div class="pdl-log-line pdl-log-info">[Systém] Skript připraven (v2.2.1). Klikněte na Spustit.</div>
                 </div>
             </div>
         `;
@@ -938,7 +946,7 @@
         }
     }
 
-    const sessionLog=['[Systém] Skript připraven (v2.2.0).'];
+    const sessionLog=['[Systém] Skript připraven (v2.2.1).'];
     function addLog(msg,type='info'){
         const text='['+new Date().toLocaleTimeString()+'] '+String(msg);
         sessionLog.push(text);
@@ -1003,10 +1011,29 @@
         if(msg)parts.push(String(msg).replace(/https?:\/\/[^\s]+/g,'[URL]').slice(0,130));
         return (parts.join(' / ')||fallback).replace(/https?:\/\/[^\s]+/g,'[URL]');
     }
+    // A denied filename extension is a local download policy, not a network failure.
+    const blockedExtensions=new Set();
+    let blockedDownloadThisPost=false;
+    function downloadExtension(path){
+        return String(path).split('/').pop().match(/\.[^.]+$/)?.[0].toLowerCase()||'';
+    }
+    function blockedDownloadResult(path,mark=false){
+        const ext=downloadExtension(path);
+        if(!mark&&!blockedExtensions.has(ext))return null;
+        blockedDownloadThisPost=true;
+        const error='not_whitelisted: '+(ext||'soubor bez přípony')+' není povolen(a) správcem userscriptů';
+        if(mark&&!blockedExtensions.has(ext)){
+            blockedExtensions.add(ext);
+            addLog(error+'. Povol příponu v nastavení stahování (Whitelisted File Extensions) a spusť synchronizaci znovu. Další pokusy o tuto příponu nyní přeskakuji.','error');
+        }
+        return {ok:false,error,permanent:true,blockedExtension:ext};
+    }
     function downloadFileGM(url, subpath) {
+        const blocked=blockedDownloadResult(subpath);
+        if(blocked)return Promise.resolve(blocked);
         return new Promise(resolve=>{
             let loaded=0,known=false,settled=false;
-            const done=(ok,error)=>{if(settled)return;settled=true;run.inflight=0;if(ok&&/^https?:/.test(url)){run.bytes+=loaded;if(!known)run.sizeUnknown=true;}activeRequest=null;resolve({ok,size:known?loaded:null,error});};
+            const done=(ok,error)=>{if(settled)return;settled=true;run.inflight=0;if(ok&&/^https?:/.test(url)){run.bytes+=loaded;if(!known)run.sizeUnknown=true;}activeRequest=null;resolve(!ok&&/\bnot_whitelisted\b/i.test(error||'')?blockedDownloadResult(subpath,true):{ok,size:known?loaded:null,error});};
             try {
                 const opts={url,name:subpath,saveAs:false,conflictAction:'overwrite',timeout:180000,
                     onprogress:e=>{known=true;loaded=e.loaded||0;run.inflight=loaded;downloadMetrics();},
@@ -1292,6 +1319,7 @@
         if(rootNeedsPermission)throw new Error('Znovu vyber dřívější kořenový adresář, nebo výslovně zvol Downloads.');
         if(rootHandle && await rootHandle.queryPermission({mode:'readwrite'})!=='granted') throw new Error('Znovu vyber kořenový adresář.');
         STATE.isRunning=true;STATE.isPaused=false;STATE.shouldStop=false;
+        blockedExtensions.clear();blockedDownloadThisPost=false;
         STATE.initialDownloadedIds=loadDownloadedHistory();STATE.processedInCurrentSession.clear();
         Object.keys(STATE.stats).forEach(k=>STATE.stats[k]=0);
         Object.keys(run).forEach(k=>run[k]=k==='sizeUnknown'?false:0);run.started=Date.now();
@@ -1343,8 +1371,9 @@
                     }else{
                         STATE.stats.newPosts++;
                         try{
+                            blockedDownloadThisPost=false;
                             let result=await processPost(post.url,post.id);
-                            if(result===false&&!STATE.shouldStop&&settings.mode!=='all'&&settings.retries>0){addLog('Obnovuji detail příspěvku a zkouším zbývající soubory.','warn');run.retries++;await sleep(1500);result=await processPost(post.url,post.id);}
+                            if(result===false&&!blockedDownloadThisPost&&!STATE.shouldStop&&settings.mode!=='all'&&settings.retries>0){addLog('Obnovuji detail příspěvku a zkouším zbývající soubory.','warn');run.retries++;await sleep(1500);result=await processPost(post.url,post.id);}
                             if(result===true||result==='filtered'){
                                 if(result===true)saveToDownloadedHistory(post.id);
                                 activeScope.pending=activeScope.pending.filter(p=>p.id!==post.id);
