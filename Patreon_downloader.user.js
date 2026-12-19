@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Patreon Downloader & Offline Gallery
 // @namespace    https://patreon.com/
-// @version      2.1.0
+// @version      2.2.0
 // @description  Stahuje posty, plná rozlišení obrázků, přílohy a vytváří offline HTML galerii s moderním lightboxem ve stylu Patreonu.
 // @author       Kamdar
 // @match        https://www.patreon.com/*
@@ -58,7 +58,7 @@
         delayBetweenPosts: 1.5,
         customFolder: '',
         mode: 'sync', keyword: '', tagFilter: '', dateFrom: '', dateTo: '', selectedIds: '',
-        layout: 'legacy', reorganize: false, retries: 2, dlAV: true, centralGallery: true, compactList: false
+        layout: 'legacy', reorganize: false, retries: 2, dlAV: true, centralGallery: true, compactList: false, galleryEvery: 25
     }, GM_getValue(SETTINGS_KEY, {}));
 
     // 2.0 – local archive, checkpoint and transfer layer. Never changes the old folder layout by default.
@@ -206,23 +206,95 @@
         updateHUDStats();
         return r;
     }
-    async function saveBlobOrGM(blob, path, originalUrl) {
-        if (rootHandle) {
-            const result = await writeDisk(path,blob);
-            run.bytes += blob.size; return {ok:true,...result};
+    function blobDataUrl(blob){
+        return new Promise((resolve,reject)=>{
+            const reader=new FileReader();reader.onload=()=>resolve(reader.result);
+            reader.onerror=()=>reject(reader.error||new Error('Převod dat selhal'));reader.readAsDataURL(blob);
+        });
+    }
+    async function saveBlobOrGM(blob,path,originalUrl,allowStopped=false){
+        if(!blob?.size)return {ok:false,error:'Prázdný soubor'};
+        if(rootHandle){
+            const result=await writeDisk(path,blob);
+            run.bytes+=blob.size;return {ok:true,...result};
         }
-        // Data URLs work with existing GM downloader settings; blob is used for large payloads.
-        const objectUrl = URL.createObjectURL(blob);
-        try {
-            const result = await downloadFileGM(objectUrl,path);
-            if (result.ok) {run.bytes+=blob.size; return {...result,size:blob.size};}
-            if (originalUrl) return await downloadFileGM(originalUrl,path);
-            if (blob.size < 10*1024*1024) {
-                const base64 = await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(reader.error);reader.readAsDataURL(blob);});
-                return await downloadFileGM(base64,path);
+        let result={ok:false,error:'Uložení binárního souboru selhalo'};
+        // Malé soubory: data URL je kompatibilnější s Firefoxem/Violentmonkey než blob URL.
+        // Zachováme původní příponu i bajty, bez druhého stahování z Patreonu.
+        const binary=new Blob([blob],{type:'application/octet-stream'});
+        if(binary.size<=10*1024*1024){
+            try{
+                result=await downloadFileGM(await blobDataUrl(binary),path);
+                if(result.ok){run.bytes+=blob.size;return {...result,size:blob.size};}
+                addLog('Uložení přes data URL selhalo: '+result.error+'; zkouším Blob.','warn');
+            }catch(e){addLog('Převod data URL: '+transferError(e),'warn');}
+        }
+        if(STATE.shouldStop&&!allowStopped)return result;
+        const objectUrl=URL.createObjectURL(binary);
+        try{
+            result=await downloadFileGM(objectUrl,path);
+            if(result.ok){run.bytes+=blob.size;return {...result,size:blob.size};}
+            if(originalUrl&&!STATE.shouldStop){
+                addLog('Uložení přes Blob selhalo: '+result.error+'; zkouším přímý přenos.','warn');
+                return await downloadFileGM(originalUrl,path);
             }
             return result;
-        } finally {URL.revokeObjectURL(objectUrl);}
+        }finally{URL.revokeObjectURL(objectUrl);}
+    }
+    function nativePatreonAttachment(url){
+        try{
+            const u=new URL(url);
+            return /(^|\.)patreon\.com$/i.test(u.hostname)&&u.pathname==='/file';
+        }catch{return false;}
+    }
+    async function verifyAttachmentBlob(blob,name,headers=''){
+        if(!blob?.size)throw new Error('Server vrátil prázdný soubor');
+        const mime=(headers.match(/^content-type:\s*([^;\r\n]+)/im)?.[1]||blob.type||'').trim().toLowerCase();
+        if(/^(text\/html|application\/xhtml\+xml)$/.test(mime))throw new Error('Server vrátil HTML namísto přílohy ('+mime+')');
+        const head=await blob.slice(0,256).text();
+        if(/^\s*(?:<!doctype\s+html|<html|<head|<body)\b/i.test(head))throw new Error('Odpovědí je HTML, nikoli soubor');
+        if(/\.rtf$/i.test(name)&&!/^\s*\{\\rtf\d/i.test(head.replace(/^\uFEFF/,'')))throw new Error('Neplatná hlavička RTF (soubor není RTF)');
+        return true;
+    }
+    async function fetchAttachment(url){
+        // Native /file requires the current authenticated session. Signed CDN URLs do not need cookies.
+        // GM XHR follows redirects and can read cross-origin binary data.
+        try{return await requestLinked(url);}
+        catch(e){
+            if(!nativePatreonAttachment(url)||STATE.shouldStop)throw e;
+            // Same-origin browser fetch is useful when the userscript extension loses session cookies.
+            try{
+                const r=await fetch(url,{credentials:'include',signal:AbortSignal.timeout(60000)});
+                if(!r.ok)throw new Error('HTTP '+r.status);
+                return {response:await r.blob(),responseHeaders:[...r.headers].map(([k,v])=>k+': '+v).join('\r\n'),finalUrl:r.url};
+            }catch(f){throw new Error('GM XHR: '+e.message+'; fetch: '+f.message);}
+        }
+    }
+    async function transferAttachment(att,path){
+        const urls=[...new Set([att.fallback,att.url,...(att.candidates||[])].filter(Boolean))];
+        let last='Žádná dostupná varianta přílohy';
+        for(let attempt=0;attempt<=settings.retries;attempt++){
+            for(const url of urls){
+                if(!await canContinue())return {ok:false,error:'Přerušeno'};
+                const label=nativePatreonAttachment(url)?'Patreon /file':url===att.fallback?'podepsaná CDN adresa':'zdroj přílohy';
+                try{
+                    const res=await fetchAttachment(url);
+                    await verifyAttachmentBlob(res.response,att.name,res.responseHeaders||'');
+                    const result=await saveBlobOrGM(res.response,path,null);
+                    if(result.ok){addLog('Příloha uložena: '+att.name+' ('+res.response.size+' B; '+label+').','success');return {...result,url};}
+                    last=result.error||'Uložení souboru selhalo';
+                    addLog('Příloha '+att.name+' ('+label+'): '+last,'warn');
+                    // Binary data was validated; last resort direct download from the same authorized URL.
+                    if(!rootHandle&&!STATE.shouldStop){
+                        const direct=await downloadFileGM(url,path);
+                        if(direct.ok)return {...direct,url};
+                        last=direct.error||last;
+                    }
+                }catch(e){last=e.message;addLog('Příloha '+att.name+' ('+label+'): '+last,'warn');}
+            }
+            if(attempt<settings.retries&&!STATE.shouldStop){run.retries++;await sleep(1000*2**attempt);}
+        }
+        return {ok:false,error:last};
     }
     async function archiveTransfer(urls,path,kind) {
         for (let attempt=0;attempt<=settings.retries;attempt++) {
@@ -714,6 +786,7 @@
                     <select id="pdl-layout" class="pdl-input"><option value="legacy">Původní (podle typu)</option><option value="post">Každý příspěvek zvlášť</option><option value="year">Podle roku a typu</option><option value="flat">Vše v jedné složce</option></select>
                     <label>Opakování přenosu</label><input id="pdl-retries" class="pdl-input" type="number" min="0" max="4">
                     <label class="pdl-checkbox-label"><input id="pdl-dlAV" type="checkbox"> Video a audio (přímé soubory)</label>
+                    <label>Průběžná galerie – po kolika příspěvcích</label><input id="pdl-galleryEvery" class="pdl-input" type="number" min="1" max="100">
                     <label class="pdl-checkbox-label"><input id="pdl-centralGallery" type="checkbox"> Centrální galerie všech autorů</label>
                     <label class="pdl-checkbox-label"><input id="pdl-compactList" type="checkbox"> Odlehčený výpis (jen názvy a datumy)</label>
                 </div>
@@ -755,11 +828,12 @@
 
                 <div id="pdl-metrics" style="font-size:11px;color:#b9c1cd;line-height:1.55"></div>
                 <div class="pdl-actions">
+                    <button class="pdl-btn pdl-btn-secondary" id="pdl-gallery-now">Uložit galerii nyní</button>
                     <button class="pdl-btn pdl-btn-secondary" id="pdl-log-open">Celý log</button>
                     <button class="pdl-btn pdl-btn-secondary" id="pdl-log-copy">Kopírovat log</button>
                 </div>
                 <div class="pdl-logs" id="pdl-logs">
-                    <div class="pdl-log-line pdl-log-info">[Systém] Skript připraven (v2.1.0). Klikněte na Spustit.</div>
+                    <div class="pdl-log-line pdl-log-info">[Systém] Skript připraven (v2.2.0). Klikněte na Spustit.</div>
                 </div>
             </div>
         `;
@@ -809,10 +883,10 @@
             getCreatorInfo();
         });
 
-        for(const key of ['mode','selectedIds','keyword','tagFilter','dateFrom','dateTo','layout','retries','dlAV','centralGallery','compactList']) {
+        for(const key of ['mode','selectedIds','keyword','tagFilter','dateFrom','dateTo','layout','retries','dlAV','centralGallery','compactList','galleryEvery']) {
             const el=document.getElementById('pdl-'+key);
             if(el.type==='checkbox') el.checked=settings[key]; else el.value=settings[key];
-            el.addEventListener('change',()=>{settings[key]=el.type==='checkbox'?el.checked:key==='retries'?Math.min(4,Math.max(0,Number(el.value)||0)):el.value;saveSettings();if(key==='compactList')configureCompact();});
+            el.addEventListener('change',()=>{settings[key]=el.type==='checkbox'?el.checked:key==='retries'?Math.min(4,Math.max(0,Number(el.value)||0)):key==='galleryEvery'?Math.min(100,Math.max(1,Number(el.value)||25)):el.value;saveSettings();if(key==='compactList')configureCompact();});
         }
         document.getElementById('pdl-pick-root').onclick=pickArchiveRoot;
         document.getElementById('pdl-clear-root').onclick=async()=>{if(!STATE.isRunning){rootHandle=null;rootNeedsPermission=false;try{await storedHandle(null,true);}catch{}displayRoot();}};
@@ -821,6 +895,7 @@
         document.getElementById('pdl-import-file').onchange=async e=>{try{if(STATE.isRunning)return;const f=e.target.files[0];if(!f)return;importBackup(JSON.parse(await f.text()));addLog('Záloha sloučena. Obnov stránku pro načtení nastavení.','success');}catch(err){addLog('Import: '+err.message,'error');}finally{e.target.value='';}};
         startBtn.disabled=true;
         configureCompact();
+        document.getElementById('pdl-gallery-now').onclick=requestGalleryNow;
         document.getElementById('pdl-log-open').onclick=openFullLog;
         document.getElementById('pdl-log-copy').onclick=copyFullLog;
         restoreRoot().finally(()=>{if(!STATE.isRunning)startBtn.disabled=false;});
@@ -863,7 +938,7 @@
         }
     }
 
-    const sessionLog=['[Systém] Skript připraven (v2.1.0).'];
+    const sessionLog=['[Systém] Skript připraven (v2.2.0).'];
     function addLog(msg,type='info'){
         const text='['+new Date().toLocaleTimeString()+'] '+String(msg);
         sessionLog.push(text);
@@ -918,20 +993,36 @@
         return n;
     }
 
+    function transferError(e,fallback='Stahování selhalo'){
+        if(!e)return fallback;
+        const parts=[];
+        if(typeof e.status==='number')parts.push('HTTP '+e.status);
+        if(e.statusText)parts.push(String(e.statusText).slice(0,100));
+        if(e.error)parts.push(String(e.error).slice(0,100));
+        const msg=e.message||e.details?.message;
+        if(msg)parts.push(String(msg).replace(/https?:\/\/[^\s]+/g,'[URL]').slice(0,130));
+        return (parts.join(' / ')||fallback).replace(/https?:\/\/[^\s]+/g,'[URL]');
+    }
     function downloadFileGM(url, subpath) {
         return new Promise(resolve=>{
             let loaded=0,known=false,settled=false;
-            const done=ok=>{if(settled)return;settled=true;run.inflight=0;if(ok&&/^https?:/.test(url)){run.bytes+=loaded;if(!known)run.sizeUnknown=true;}activeRequest=null;resolve({ok,size:known?loaded:null});};
+            const done=(ok,error)=>{if(settled)return;settled=true;run.inflight=0;if(ok&&/^https?:/.test(url)){run.bytes+=loaded;if(!known)run.sizeUnknown=true;}activeRequest=null;resolve({ok,size:known?loaded:null,error});};
             try {
-                activeRequest=GM_download({url,name:subpath,saveAs:false,conflictAction:'overwrite',
+                const opts={url,name:subpath,saveAs:false,conflictAction:'overwrite',timeout:180000,
                     onprogress:e=>{known=true;loaded=e.loaded||0;run.inflight=loaded;downloadMetrics();},
-                    onload:()=>done(true),onerror:()=>done(false),ontimeout:()=>done(false),onabort:()=>done(false)});
-            }catch{done(false);}
+                    onload:e=>done(!(e?.status>=400),e?.status>=400?transferError(e):undefined),
+                    onerror:e=>done(false,transferError(e,'GM_download: chyba')),
+                    ontimeout:e=>done(false,transferError(e,'GM_download: timeout')),
+                    onabort:()=>done(false,'Přerušeno')};
+                activeRequest=GM_download(opts);
+            }catch(e){done(false,transferError(e));}
         });
     }
     async function downloadTextFileGM(content,subpath,mime='text/html') {
         if(rootHandle) {try{return {ok:true,...await writeDisk(subpath,new Blob([content],{type:mime}))};}catch(e){addLog(e.message,'error');return {ok:false};}}
-        return downloadFileGM('data:'+mime+';charset=utf-8,'+encodeURIComponent(content),subpath);
+        const data='data:'+mime+';charset=utf-8,'+encodeURIComponent(content);
+        if(data.length<8*1024*1024)return downloadFileGM(data,subpath);
+        return saveBlobOrGM(new Blob([content],{type:mime}),subpath,null,true);
     }
 
     // =========================================================================
@@ -1163,8 +1254,38 @@
     // =========================================================================
     // 6. HLAVNÍ CYKLUS STAHOVÁNÍ
     // =========================================================================
+    let lastGalleryAt=0,lastGalleryFinished=-1,galleryRequested=false,galleryBusy=false;
+    async function saveGalleryCheckpoint(force=false){
+        if(galleryBusy||!activeScope||!STATE.galleryCatalog.length)return;
+        if(!force&&!galleryRequested&&!settings.generateGallery)return;
+        const now=Date.now(),interval=Math.min(100,Math.max(1,Number(settings.galleryEvery)||25));
+        if(!force&&!galleryRequested&&lastGalleryAt&&run.finished-lastGalleryFinished<interval&&now-lastGalleryAt<300000)return;
+        galleryBusy=true;galleryRequested=false;
+        try{
+            await generateAndSaveGallery();
+            lastGalleryAt=Date.now();lastGalleryFinished=run.finished;
+            addLog('Galerie uložena: '+STATE.galleryCatalog.length+' příspěvků ('+STATE.baseFolder+'/gallery.html).','success');
+        }catch(e){STATE.stats.errors++;lastGalleryAt=Date.now();lastGalleryFinished=run.finished;addLog('Galerie: '+e.message,'error');}
+        finally{galleryBusy=false;}
+    }
+    async function requestGalleryNow(){
+        if(STATE.isRunning){galleryRequested=true;addLog('Uložení galerie naplánováno po aktuálním příspěvku.','info');return;}
+        if(galleryBusy)return;
+        try{
+            getCreatorInfo();
+            if(!validPath(STATE.baseFolder))throw new Error('Neplatná cílová složka');
+            if(rootNeedsPermission)throw new Error('Nejdřív obnov oprávnění k vybranému adresáři.');
+            activeScope=scopeFor(STATE.creatorName,STATE.baseFolder);
+            migrateCatalog(activeScope,GM_getValue('patreon_catalog_'+STATE.creatorName+'_'+STATE.baseFolder,[]));
+            STATE.galleryCatalog=Object.values(activeScope.posts).map(p=>p.record).filter(Boolean);
+            if(!STATE.galleryCatalog.length){addLog('Zatím není co uložit do galerie.','warn');return;}
+            await saveGalleryCheckpoint(true);
+        }catch(e){addLog('Galerie: '+e.message,'error');}
+    }
+
     async function startScraping() {
         if(STATE.isRunning)return;
+        if(galleryBusy)throw new Error('Počkej na dokončení ukládání galerie.');
         getCreatorInfo();
         if(!validPath(STATE.baseFolder))throw new Error('Zadej relativní složku bez .. a bez písmene disku.');
         if(settings.dateFrom&&settings.dateTo&&settings.dateFrom>settings.dateTo)throw new Error('Datum od musí být před datem do.');
@@ -1174,6 +1295,7 @@
         STATE.initialDownloadedIds=loadDownloadedHistory();STATE.processedInCurrentSession.clear();
         Object.keys(STATE.stats).forEach(k=>STATE.stats[k]=0);
         Object.keys(run).forEach(k=>run[k]=k==='sizeUnknown'?false:0);run.started=Date.now();
+        lastGalleryAt=0;lastGalleryFinished=-1;galleryRequested=false;
         activeScope=scopeFor(STATE.creatorName,STATE.baseFolder);
         migrateCatalog(activeScope,GM_getValue('patreon_catalog_'+STATE.creatorName+'_'+STATE.baseFolder,[]));
         STATE.galleryCatalog=Object.values(activeScope.posts).map(p=>p.record).filter(Boolean);
@@ -1230,7 +1352,9 @@
                         }catch(e){STATE.stats.errors++;addLog('Post '+post.id+': '+e.message,'error');}
                         await sleep(Math.max(0,settings.delayBetweenPosts)*1000);
                     }
-                    persistArchive();run.finished++;updateHUDStats();updateHUDStatus('Zpracováno '+run.finished+' / '+run.known,run.known?100*run.finished/run.known:0);
+                    persistArchive();run.finished++;
+                    if(!STATE.shouldStop)await saveGalleryCheckpoint();
+                    updateHUDStats();updateHUDStatus('Zpracováno '+run.finished+' / '+run.known,run.known?100*run.finished/run.known:0);
                 }
                 if(single||settings.mode==='selected'||STATE.shouldStop)break;
                 updateHUDStatus('Načítám další příspěvky…');
@@ -1269,7 +1393,7 @@
 
     async function finishScraping() {
         try {
-            if(activeScope){persistArchive();if(settings.generateGallery&&STATE.galleryCatalog.length)await generateAndSaveGallery();}
+            if(activeScope){persistArchive();if((settings.generateGallery||galleryRequested)&&STATE.galleryCatalog.length)await saveGalleryCheckpoint(true);}
         }catch(e){STATE.stats.errors++;addLog('Galerie: '+e.message,'error');}
         finally{
             STATE.isRunning=false;
@@ -1472,7 +1596,7 @@
 
     // Patreon používá pro každé médium stejný identifikátor nezávisle na velikosti.
     function mediaInfo(url, postId) {
-        if (!/(^|\.)patreonusercontent\.com$/i.test(url.hostname)) return null;
+        if (!url || !/(^|\.)patreonusercontent\.com$/i.test(url.hostname)) return null;
         const m = url.pathname.match(/\/patreon-media\/p\/post\/([^/]+)\/([^/]+)\/([^/]+)\/([^/]+)$/);
         if (!m || m[1] !== String(postId)) return null;
         let variant = {};
@@ -1483,9 +1607,14 @@
         return { key: m[2], score, full, file: m[4] };
     }
 
+    function isContactLink(url,name=''){
+        if(!url)return true;
+        return /\/cdn-cgi\/l\/email-protection(?:\/|$)/i.test(url.pathname)
+            || /^(?:\[email protected\]|\[email protection\])$/i.test(String(name).trim());
+    }
     function collectPostMedia(doc, html, base, postId, contentEl) {
         const imageGroups = new Map(), attachments = new Map();
-        const rawMedia = new Map();
+        const rawMedia = new Map(), attachmentVariants = new Map();
         const addImage = (raw, fromDOM = false) => {
             const u = httpUrl(raw, base);
             if (!u) return;
@@ -1505,6 +1634,7 @@
             const u = httpUrl(m[0], base);
             const media = u && mediaInfo(u, postId);
             if (media && IMAGE_EXT.test(u.pathname)) addImage(u.href);
+            else if(media){if(!attachmentVariants.has(media.key))attachmentVariants.set(media.key,new Set());attachmentVariants.get(media.key).add(u.href);}
         }
         for (const m of normalize.matchAll(/"download_url"\s*:\s*"([^"]+)"\s*,\s*"file_name"\s*:\s*"([^"]+)"/g)) {
             const u = httpUrl(m[1], base);
@@ -1523,12 +1653,14 @@
         }
         const addAttachment = (raw, name, kind, fallback) => {
             const u = httpUrl(raw, base);
-            if (!u || u.href === httpUrl(base, base)?.href) return;
+            if (!u || u.href === httpUrl(base, base)?.href || isContactLink(u,name)) return;
             if (attachments.has(u.href)) return;
             // Do not fetch local network targets or account/action URLs from post links.
             if (/^(localhost|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|\[)/i.test(u.hostname)
                 || /\/(logout|signout|unsubscribe|delete)(\/|$)/i.test(u.pathname)) return;
-            attachments.set(u.href, { url: u.href, name: sanitizeFileName(name || urlName(u.href)), kind, fallback });
+            const info=mediaInfo(httpUrl(fallback||u.href,base),postId);
+            const candidates=info?[...(attachmentVariants.get(info.key)||[])].filter(v=>mediaInfo(new URL(v),postId)?.full):[];
+            attachments.set(u.href, { url: u.href, name: sanitizeFileName(name || urlName(u.href)), kind, fallback, candidates });
         };
         for (const a of doc.querySelectorAll('a[data-tag="post-attachment-link"], [data-tag="post-attachments"] a[href], a[href*="/file?h="]')) {
             const name = a.querySelector('p')?.textContent.trim() || a.textContent.trim();
@@ -1582,8 +1714,8 @@
             const bad=message=>{clean();reject(new Error(message));};
             activeRequest=GM_xmlhttpRequest({method:'GET',url,anonymous:new URL(url).origin!==location.origin,responseType:'blob',timeout:180000,
                 onprogress:e=>{run.inflight=e.loaded||0;downloadMetrics();},
-                onload:r=>{clean();if(r.status>=200&&r.status<300&&r.response)resolve(r);else reject(new Error('HTTP '+r.status));},
-                onerror:()=>bad('Síťová chyba'),ontimeout:()=>bad('Timeout'),onabort:()=>bad('Přerušeno')});
+                onload:r=>{clean();if(r.status>=200&&r.status<300&&r.response)resolve(r);else {const err=new Error('HTTP '+r.status);err.status=r.status;reject(err);}},
+                onerror:e=>bad(transferError(e,'Síťová chyba')),ontimeout:e=>bad(transferError(e,'Timeout')),onabort:()=>bad('Přerušeno')});
         });
     }
 
@@ -1656,9 +1788,9 @@
         const path = STATE.baseFolder + '/' + relativePath;
         let result;
         if(pageHtml!==null)result=await downloadTextFileGM(pageHtml,path);
-        else if(blob)result=await saveBlobOrGM(blob,path,att.url);
-        else result=await archiveTransfer([att.url,att.fallback],path,'attachment');
-        if(!result.ok)return null;
+        else if(blob){await verifyAttachmentBlob(blob,name);result=await saveBlobOrGM(blob,path,att.url);}
+        else result=await transferAttachment(att,path);
+        if(!result.ok)throw new Error(result.error||'Uložení přílohy selhalo');
         const record={name,fileName,relativePath,url:att.url};
         logFile(key,relativePath,record,result);
         return record;
@@ -2201,7 +2333,7 @@
         updateHUDStatus('Ukládám galerie a katalog…');
         const own=STATE.galleryCatalog.map(p=>galleryRecord(p,activeScope,false));
         let result=await downloadTextFileGM(buildGallery(STATE.creatorName,own),STATE.baseFolder+'/gallery.html');
-        if(!result.ok)throw new Error('Zápis vlastní galerie selhal');
+        if(!result.ok)throw new Error('Zápis vlastní galerie selhal: '+(result.error||'neznámá chyba'));
         result=await downloadTextFileGM(JSON.stringify({schema:2,creator:STATE.creatorName,scope:activeScope},null,2),STATE.baseFolder+'/catalog.json','application/json');
         if(!result.ok)addLog('Zápis catalog.json selhal','warn');
         if(!settings.centralGallery)return;
@@ -2213,7 +2345,7 @@
         persistArchive();
         const all=Object.values(archive.scopes).filter(s=>validPath(s.folder)).flatMap(scope=>Object.values(scope.posts).filter(p=>p.record).map(p=>galleryRecord(p.record,scope,true)));
         result=await downloadTextFileGM(buildGallery('Patreon – všichni autoři',all),'Patreon-gallery.html');
-        if(!result.ok)throw new Error('Zápis centrální galerie selhal');
+        if(!result.ok)throw new Error('Zápis centrální galerie selhal: '+(result.error||'neznámá chyba'));
     }
 
     function escapeHtml(str) {
