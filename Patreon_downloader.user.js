@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Patreon Downloader & Offline Gallery
 // @namespace    https://patreon.com/
-// @version      1.4.0
+// @version      1.5.0
 // @description  Stahuje posty, plná rozlišení obrázků, přílohy a vytváří offline HTML galerii s moderním lightboxem ve stylu Patreonu.
 // @author       Kamdar
 // @match        https://www.patreon.com/*
@@ -14,6 +14,9 @@
 // @grant        GM_xmlhttpRequest
 // @connect      patreon.com
 // @connect      patreonusercontent.com
+// @connect      *
+// @updateURL    https://raw.githubusercontent.com/Kamdar-Wolf/Script/main/Patreon_downloader.user.js
+// @downloadURL  https://raw.githubusercontent.com/Kamdar-Wolf/Script/main/Patreon_downloader.user.js
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -47,6 +50,7 @@
     const settings = Object.assign({
         dlImages: true,
         dlAttachments: true,
+        dlLinkedPages: true,
         dlPostsHtml: true,
         generateGallery: true,
         preferLargeVariants: true,
@@ -73,6 +77,15 @@
             }
         }
 
+        const creatorLink = document.querySelector('a[aria-label="Link to creator\'s page"]');
+        if (/^\/posts\//.test(location.pathname) && creatorLink) {
+            const creatorPath = new URL(creatorLink.href).pathname.split('/').filter(Boolean).pop();
+            if (creatorPath) {
+                STATE.creatorName = sanitizeFileName(creatorPath);
+                STATE.baseFolder = settings.customFolder.trim() || `Patreon/${STATE.creatorName}`;
+                return STATE.creatorName;
+            }
+        }
         const pathSegments = window.location.pathname.split('/').filter(Boolean);
         let detected = '';
 
@@ -396,7 +409,11 @@
                     </label>
                     <label class="pdl-checkbox-label">
                         <input type="checkbox" id="pdl-opt-att" ${settings.dlAttachments ? 'checked' : ''}>
-                        Přílohy
+                        Přílohy / soubory
+                    </label>
+                    <label class="pdl-checkbox-label">
+                        <input type="checkbox" id="pdl-opt-links" ${settings.dlLinkedPages ? 'checked' : ''}>
+                        Odkazované stránky
                     </label>
                     <label class="pdl-checkbox-label">
                         <input type="checkbox" id="pdl-opt-post" ${settings.dlPostsHtml ? 'checked' : ''}>
@@ -452,7 +469,7 @@
                 </div>
 
                 <div class="pdl-logs" id="pdl-logs">
-                    <div class="pdl-log-line pdl-log-info">[Systém] Skript připraven (v1.4.0). Klikněte na Spustit.</div>
+                    <div class="pdl-log-line pdl-log-info">[Systém] Skript připraven (v1.5.0). Klikněte na Spustit.</div>
                 </div>
             </div>
         `;
@@ -481,9 +498,10 @@
         toggleBtn.addEventListener('click', toggleMinimize);
         resetHistBtn.addEventListener('click', clearDownloadedHistory);
 
-        ['dlImages', 'dlAttachments', 'dlPostsHtml', 'generateGallery', 'preferLargeVariants'].forEach(key => {
+        ['dlImages', 'dlAttachments', 'dlLinkedPages', 'dlPostsHtml', 'generateGallery', 'preferLargeVariants'].forEach(key => {
             const elId = key === 'dlImages' ? 'pdl-opt-img' :
                          key === 'dlAttachments' ? 'pdl-opt-att' :
+                         key === 'dlLinkedPages' ? 'pdl-opt-links' :
                          key === 'dlPostsHtml' ? 'pdl-opt-post' :
                          key === 'preferLargeVariants' ? 'pdl-opt-prefer-large' : 'pdl-opt-gallery';
             const chk = document.getElementById(elId);
@@ -619,6 +637,11 @@
     }
 
     function getUniquePostsFromPage() {
+        if (/^\/posts\//.test(location.pathname)) {
+            const id = extractPostId(location.origin + location.pathname);
+            if (id) return [{ id, url: location.origin + location.pathname,
+                title: document.querySelector('[data-tag="post-title"]')?.textContent.trim() || document.title }];
+        }
         const links = Array.from(document.querySelectorAll('a[data-tag="post-title"], a[data-tag="post-published-at"], a[href*="/posts/"]'));
         const unique = [];
         const seenInDOM = new Set();
@@ -672,6 +695,9 @@
 
         STATE.initialDownloadedIds = loadDownloadedHistory();
         STATE.processedInCurrentSession.clear();
+        Object.keys(STATE.stats).forEach(key => STATE.stats[key] = 0);
+        STATE.galleryCatalog = GM_getValue('patreon_catalog_' + STATE.creatorName + '_' + STATE.baseFolder, []);
+        updateHUDStats();
 
         document.getElementById('pdl-btn-start').disabled = true;
         document.getElementById('pdl-btn-pause').disabled = false;
@@ -694,7 +720,8 @@
 
             for (let i = 0; i < uniquePosts.length; i++) {
                 if (STATE.shouldStop) break;
-                while (STATE.isPaused) await sleep(500);
+                while (STATE.isPaused && !STATE.shouldStop) await sleep(500);
+                if (STATE.shouldStop) break;
 
                 const post = uniquePosts[i];
 
@@ -726,9 +753,11 @@
                 updateHUDStatus(`Zpracovávám nový post ID: ${post.id}...`);
 
                 try {
-                    await processPost(post.url, post.id);
-                    saveToDownloadedHistory(post.id);
+                    const complete = await processPost(post.url, post.id);
+                    if (complete) saveToDownloadedHistory(post.id);
+                    else addLog('Post není kompletní; příště bude možné jej stáhnout znovu.', 'warn');
                 } catch (err) {
+                    STATE.stats.errors++;
                     console.error('Chyba zpracování postu:', err);
                     addLog(`Chyba postu ${post.id}: ${err.message}`, 'error');
                 }
@@ -736,7 +765,7 @@
                 await sleep(settings.delayBetweenPosts * 1000);
             }
 
-            if (STATE.shouldStop) break;
+            if (STATE.shouldStop || /^\/posts\//.test(location.pathname)) break;
 
             if (uniquePosts.length > 0 && newlyProcessedCount === 0 && alreadyDownloadedCount === uniquePosts.length) {
                 addLog('Všechny načtené posty jsou již v historii stažené. Ukončuji stahování.', 'success');
@@ -791,7 +820,7 @@
             await generateAndSaveGallery();
         }
 
-        updateHUDStatus('Hotovo!', 100);
+        updateHUDStatus(STATE.shouldStop ? 'Zastaveno' : STATE.stats.errors ? `Dokončeno s chybami (${STATE.stats.errors})` : 'Hotovo!', 100);
         addLog(`Dokončeno! Nových: ${STATE.stats.newPosts}, Přeskočeno (historie): ${STATE.stats.skippedDuplicates}, Přeskočeno (small varianty): ${STATE.stats.skippedSmallVariants}, Souborů: ${STATE.stats.imagesDownloaded + STATE.stats.attachmentsDownloaded + STATE.stats.postsDownloaded}`, 'success');
     }
 
@@ -959,6 +988,227 @@
     // =========================================================================
     // 9. ZPRACOVÁNÍ JEDNOTLIVÉHO POSTU
     // =========================================================================
+        const IMAGE_EXT = /\.(jpg|jpeg|png|webp|gif|avif|bmp|tiff?)$/i;
+    const FILE_EXT = /\.(pdf|rtf|txt|docx?|xlsx?|pptx?|odt|ods|epub|zip|rar|7z|tar|gz|mp[34]|mov|mkv|wav|flac|ogg|webm|psd|clip|kra|blend|stl|obj|glb|gltf|jpg|jpeg|png|webp|gif|avif|bmp|tiff?|csv|json|xml|svg)$/i;
+
+    function httpUrl(raw, base) {
+        try {
+            const u = new URL(raw, base);
+            if (!raw || !/^https?:$/.test(u.protocol) || u.username || u.password) return null;
+            u.hash = '';
+            return u;
+        } catch { return null; }
+    }
+
+    function urlName(url) {
+        try { return decodeURIComponent(new URL(url).pathname.split('/').pop() || 'stranka'); }
+        catch { return 'soubor'; }
+    }
+
+    function localPath(path) {
+        return path.split('/').map(encodeURIComponent).join('/');
+    }
+
+    // Patreon používá pro každé médium stejný identifikátor nezávisle na velikosti.
+    function mediaInfo(url, postId) {
+        if (!/(^|\.)patreonusercontent\.com$/i.test(url.hostname)) return null;
+        const m = url.pathname.match(/\/patreon-media\/p\/post\/([^/]+)\/([^/]+)\/([^/]+)\/([^/]+)$/);
+        if (!m || m[1] !== String(postId)) return null;
+        let variant = {};
+        try { variant = JSON.parse(atob(decodeURIComponent(m[3]).replace(/-/g, '+').replace(/_/g, '/'))); } catch {}
+        const full = variant.q === 100 || variant.p === 1;
+        const score = full ? (variant.q === 100 ? 10000000 : variant.a ? 9000000 : 8000000)
+            : Math.max(Number(variant.w) || 0, Number(variant.h) || 0) * (variant.w && variant.h ? 1 : 2);
+        return { key: m[2], score, full, file: m[4] };
+    }
+
+    function collectPostMedia(doc, html, base, postId, contentEl) {
+        const imageGroups = new Map(), attachments = new Map();
+        const rawMedia = new Map();
+        const addImage = (raw, fromDOM = false) => {
+            const u = httpUrl(raw, base);
+            if (!u) return;
+            const media = mediaInfo(u, postId);
+            if (/patreon-media\/p\/post\//.test(u.pathname) && !media) return;
+            if (!media && !fromDOM) return;
+            const ext = (u.pathname.match(IMAGE_EXT) || [])[1];
+            if (!ext && !fromDOM) return;
+            const key = media ? media.key : u.href;
+            if (!imageGroups.has(key)) imageGroups.set(key, { ext: ext?.toLowerCase() || 'jpg', candidates: new Map() });
+            imageGroups.get(key).candidates.set(u.href, media?.score || 0);
+        };
+        const normalize = html.replace(/\\+u0026/gi, '&').replace(/\\+\//g, '/')
+            .replace(/&amp;/gi, '&').replace(/\\+"/g, '"');
+        // Skenujeme všechny podepsané varianty, nikoli jedinou konstantu tokenu.
+        for (const m of normalize.matchAll(/https?:\/\/[^\s"'<>\\]+/g)) {
+            const u = httpUrl(m[0], base);
+            const media = u && mediaInfo(u, postId);
+            if (media && IMAGE_EXT.test(u.pathname)) addImage(u.href);
+        }
+        for (const m of normalize.matchAll(/"download_url"\s*:\s*"([^"]+)"\s*,\s*"file_name"\s*:\s*"([^"]+)"/g)) {
+            const u = httpUrl(m[1], base);
+            const media = u && mediaInfo(u, postId);
+            if (media && !IMAGE_EXT.test(u.pathname)) rawMedia.set(m[2], u.href);
+        }
+        for (const img of doc.querySelectorAll('img[data-tag="gallery-image"], .patreon-post-content img, [data-tag="post-content"] img')) {
+            for (const attr of ['src', 'data-src', 'data-original']) {
+                const raw = img.getAttribute(attr);
+                if (raw && (/^https?:\/\//i.test(raw) || raw.startsWith('//') || raw.startsWith('/'))) addImage(raw, true);
+            }
+            for (const raw of (img.getAttribute('srcset') || '').split(/,\s*/)) {
+                const value = raw.trim().split(/\s+/)[0];
+                if (/^(https?:\/\/|\/)/i.test(value)) addImage(value, true);
+            }
+        }
+        const addAttachment = (raw, name, kind, fallback) => {
+            const u = httpUrl(raw, base);
+            if (!u || u.href === httpUrl(base, base)?.href) return;
+            if (attachments.has(u.href)) return;
+            // Do not fetch local network targets or account/action URLs from post links.
+            if (/^(localhost|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|\[)/i.test(u.hostname)
+                || /\/(logout|signout|unsubscribe|delete)(\/|$)/i.test(u.pathname)) return;
+            attachments.set(u.href, { url: u.href, name: sanitizeFileName(name || urlName(u.href)), kind, fallback });
+        };
+        for (const a of doc.querySelectorAll('a[data-tag="post-attachment-link"], [data-tag="post-attachments"] a[href], a[href*="/file?h="]')) {
+            const name = a.querySelector('p')?.textContent.trim() || a.textContent.trim();
+            addAttachment(a.getAttribute('href'), name, 'file', rawMedia.get(name));
+        }
+        for (const [name, url] of rawMedia) {
+            if (![...attachments.values()].some(a => a.name === name)) addAttachment(url, name, 'file');
+        }
+        for (const a of contentEl?.querySelectorAll('a[href]') || []) {
+            const raw = a.getAttribute('href');
+            if (!raw || raw.startsWith('#')) continue;
+            const u = httpUrl(raw, base);
+            if (!u) continue;
+            const media = mediaInfo(u, postId);
+            if (media && imageGroups.has(media.key)) continue;
+            const direct = a.hasAttribute('download') || FILE_EXT.test(u.pathname)
+                || (/(^|\.)patreon\.com$/i.test(u.hostname) && u.pathname === '/file');
+            const name = a.getAttribute('download') || (direct && FILE_EXT.test(u.pathname) ? urlName(u.href) : a.textContent.trim()) || urlName(u.href);
+            addAttachment(u.href, name, direct ? 'file' : 'page');
+        }
+        return { images: [...imageGroups.values()].map(g => ({
+            ext: g.ext, urls: [...g.candidates].sort((a,b) => b[1]-a[1]).map(x => x[0])
+        })), attachments: [...attachments.values()] };
+    }
+
+    async function canContinue() {
+        while (STATE.isPaused && !STATE.shouldStop) await sleep(250);
+        return !STATE.shouldStop;
+    }
+
+    async function downloadCandidates(urls, path) {
+        for (const url of urls.filter(Boolean)) {
+            if (!await canContinue()) break;
+            const result = await downloadFileGM(url, path);
+            if (result.ok) {
+                if (url !== urls[0]) addLog("Použita záložní varianta souboru.", "warn");
+                return { ok: true, url };
+            }
+        }
+        return { ok: false };
+    }
+
+    function requestLinked(url) {
+        return new Promise((resolve, reject) => {
+            const sameOrigin = new URL(url).origin === location.origin;
+            GM_xmlhttpRequest({
+                method: 'GET', url, anonymous: !sameOrigin, responseType: 'blob', timeout: 90000,
+                onload: r => r.status >= 200 && r.status < 300 && r.response
+                    ? resolve(r) : reject(new Error('HTTP ' + r.status)),
+                onerror: () => reject(new Error('síťová chyba')), ontimeout: () => reject(new Error('timeout')),
+                onabort: () => reject(new Error('přerušeno'))
+            });
+        });
+    }
+
+    function headerFilename(headers) {
+        const cd = headers.match(/^content-disposition:\s*(.+)$/im)?.[1] || '';
+        const utf = cd.match(/filename\*\s*=\s*UTF-8''([^;]+)/i)?.[1];
+        if (utf) { try { return decodeURIComponent(utf.trim()); } catch {} }
+        return cd.match(/filename\s*=\s*"([^"]+)"/i)?.[1] || cd.match(/filename\s*=\s*([^;]+)/i)?.[1]?.trim() || '';
+    }
+
+    // Archiv odkazu je statická čitelná HTML kopie, bez spouštění cizích skriptů.
+    function cleanMarkup(root, base, preserveImages = false) {
+        root.querySelectorAll('script,iframe,frame,frameset,object,embed,form,input,button,link,meta,base,style,svg,math,noscript,template,video,audio,source').forEach(e => e.remove());
+        root.querySelectorAll('*').forEach(e => {
+            for (const a of [...e.attributes]) {
+                if (!['href','src','alt','title','width','height','colspan','rowspan'].includes(a.name.toLowerCase())) e.removeAttribute(a.name);
+            }
+            for (const name of ['href','src']) {
+                if (!e.hasAttribute(name)) continue;
+                const u = httpUrl(e.getAttribute(name), base);
+                if (!u || (name === 'src' && (!preserveImages || e.tagName !== 'IMG'))) e.removeAttribute(name);
+                else e.setAttribute(name,u.href);
+            }
+        });
+        if (!preserveImages) root.querySelectorAll('img').forEach(e => e.remove());
+        return root.innerHTML;
+    }
+
+    async function saveAttachment(att, datePrefix, postId, usedNames) {
+        let name = att.name.slice(0, 130) || 'soubor';
+        let blob = null, pageHtml = null;
+        if (att.kind === 'page') {
+            const res = await requestLinked(att.url);
+            const headers = res.responseHeaders || '';
+            const mime = (headers.match(/^content-type:\s*([^;\r\n]+)/im)?.[1] || res.response.type || '').toLowerCase().trim();
+            const fileName = headerFilename(headers);
+            if (/^(text\/html|application\/xhtml\+xml)$/.test(mime) && !/attachment/i.test(headers.match(/^content-disposition:.*$/im)?.[0] || '')) {
+                if (!settings.dlLinkedPages) return { skipped: true };
+                const linked = new DOMParser().parseFromString(await res.response.text(),'text/html');
+                const title = linked.title || name;
+                const body = cleanMarkup(linked.body, res.finalUrl || att.url);
+                name = sanitizeFileName(title).slice(0,120) + '.html';
+                pageHtml = '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'"><title>' +
+                    escapeHtml(title) + '</title><p>Zdroj: <a href="' + escapeHtml(att.url) + '">' + escapeHtml(att.url) + '</a></p>' + body;
+            } else {
+                if (!settings.dlAttachments) return { skipped: true };
+                blob = res.response;
+                const extMap = {'application/pdf':'.pdf','application/zip':'.zip','application/rtf':'.rtf','text/plain':'.txt','image/jpeg':'.jpg','image/png':'.png','image/webp':'.webp'};
+                name = sanitizeFileName(fileName || urlName(res.finalUrl || att.url));
+                if (!/\.[a-z0-9]{1,8}$/i.test(name)) name += extMap[mime] || '.bin';
+            }
+        }
+        name = sanitizeFileName(name);
+        let fileName = `${datePrefix}_${postId}_att_${name}`;
+        let index = 2;
+        while (usedNames.has(fileName.toLowerCase())) {
+            fileName = `${datePrefix}_${postId}_att_${index++}_${name}`;
+        }
+        usedNames.add(fileName.toLowerCase());
+        const relativePath = 'attachments/' + fileName;
+        const path = STATE.baseFolder + '/' + relativePath;
+        let result;
+        if (pageHtml !== null) result = await downloadTextFileGM(pageHtml, path);
+        else if (blob) {
+            const objectUrl = URL.createObjectURL(blob);
+            try {
+                result = await downloadFileGM(objectUrl, path);
+                if (!result.ok) result = await downloadCandidates([att.url], path);
+            } finally { URL.revokeObjectURL(objectUrl); }
+        } else result = await downloadCandidates([att.url, att.fallback], path);
+        if (!result.ok) return null;
+        return { name, fileName, relativePath, url: att.url };
+    }
+
+    function localizeContent(content, base, postRecord) {
+        if (!content) return '';
+        const clone = content.cloneNode(true);
+        cleanMarkup(clone, base, true);
+        const links = new Map(postRecord.attachments.map(a => [a.url, '../' + localPath(a.relativePath)]));
+        for (const a of clone.querySelectorAll('a[href]')) {
+            const u = httpUrl(a.getAttribute('href'), base);
+            if (u && links.has(u.href)) a.setAttribute('href', links.get(u.href));
+        }
+        // Stažené obrázky jsou již zobrazeny pod textem, nezobrazujeme je dvakrát.
+        if (settings.dlImages && postRecord.images.length) clone.querySelectorAll('img').forEach(e => e.remove());
+        return clone.innerHTML;
+    }
+
+
     async function processPost(postUrl, postId) {
         addLog(`Načítám detail postu: ${postUrl}`, 'info');
 
@@ -973,7 +1223,7 @@
 
         // 1. Titulek
         let title = 'Post_' + postId;
-        const titleEl = doc.querySelector('h1, [data-tag="post-title"]');
+        const titleEl = doc.querySelector('[data-tag="post-title"]') || doc.querySelector('h1');
         if (titleEl && titleEl.textContent.trim()) {
             title = titleEl.textContent.trim();
         } else {
@@ -1025,44 +1275,12 @@
         // 4. Komentáře
         const comments = await extractPostComments(postId, htmlText, doc);
 
-        // 5. Obsah textu postu
+        // 5–7. Obsah, obrázky a přílohy aktuálního postu
         const contentEl = doc.querySelector('.patreon-post-content, [data-tag="post-content"], .Bg7dxW_postContent');
         const contentHtml = contentEl ? contentEl.innerHTML : '';
+        const { images: fullImages, attachments } = collectPostMedia(doc, htmlText, postUrl, postId, contentEl);
 
-        // 6. Plná rozlišení obrázků:
-        const fullImages = new Set();
-        const fullTokenRegex = /"(https:\/\/c10\.patreonusercontent\.com\/4\/patreon-media\/p\/post\/[^"]*?eyJwIjoxfQ%3D%3D[^"]*?)"/g;
-        let match;
-        while ((match = fullTokenRegex.exec(htmlText)) !== null) {
-            let cleanUrl = match[1]
-                .replace(/\\u0026/g, '&')
-                .replace(/\\\//g, '/')
-                .replace(/\\/g, '');
-            fullImages.add(cleanUrl);
-        }
-
-        if (fullImages.size === 0) {
-            const galleryImgs = doc.querySelectorAll('img[data-tag="gallery-image"], img.sc-79235ff0-1, .patreon-post-content img');
-            galleryImgs.forEach(img => {
-                let src = img.getAttribute('src') || img.src;
-                if (src && src.includes('patreonusercontent.com') && !src.includes('avatar') && !src.includes('logo')) {
-                    fullImages.add(src);
-                }
-            });
-        }
-
-        // 7. Přílohy
-        const attachments = [];
-        const attLinks = doc.querySelectorAll('a[data-tag="post-attachment-link"], a[href*="/file?h="]');
-        attLinks.forEach(a => {
-            const fname = sanitizeFileName(a.textContent.trim() || 'attachment');
-            const href = a.href;
-            if (href) {
-                attachments.push({ url: href, name: fname });
-            }
-        });
-
-        addLog(`Post "${cleanTitle}" (${displayDate}): ${fullImages.size} obrázků, ${attachments.length} příloh, ${comments.length} komentářů, ${tags.length} tagů.`, 'info');
+        addLog(`Post "${cleanTitle}" (${displayDate}): ${fullImages.length} obrázků, ${attachments.length} příloh, ${comments.length} komentářů, ${tags.length} tagů.`, 'info');
 
         const postRecord = {
             id: postId,
@@ -1077,63 +1295,52 @@
             attachments: []
         };
 
+        let complete = true;
+        const fail = name => {
+            complete = false;
+            STATE.stats.errors++;
+            addLog(`Nepodařilo se stáhnout: ${name}`, 'error');
+        };
         // --- STAHOVÁNÍ OBRÁZKŮ ---
-        if (settings.dlImages && fullImages.size > 0) {
-            let imgIndex = 1;
-            for (const imgUrl of fullImages) {
-                const extMatch = imgUrl.match(/\.(jpg|jpeg|png|webp|gif)/i);
-                const ext = extMatch ? extMatch[1].toLowerCase() : 'jpg';
-                const imgFileName = `${datePrefix}_${postId}_img${String(imgIndex).padStart(2, '0')}.${ext}`;
-                const relativePath = `${STATE.baseFolder}/images/${imgFileName}`;
-
-                updateHUDStatus(`Stahuji obrázek ${imgIndex}/${fullImages.size} postu...`);
-                await downloadFileGM(imgUrl, relativePath);
-
-                postRecord.images.push({
-                    fileName: imgFileName,
-                    relativePath: `images/${imgFileName}`,
-                    origUrl: imgUrl
-                });
-
+        if (settings.dlImages) {
+            let imgIndex = 0;
+            for (const img of fullImages) {
+                if (!await canContinue()) return false;
+                imgIndex++;
+                const imgFileName = `${datePrefix}_${postId}_img${String(imgIndex).padStart(2, '0')}.${img.ext}`;
+                const relativePath = `images/${imgFileName}`;
+                updateHUDStatus(`Stahuji obrázek ${imgIndex}/${fullImages.length} postu...`);
+                const result = await downloadCandidates(img.urls, `${STATE.baseFolder}/${relativePath}`);
+                if (!result.ok) { fail(imgFileName); continue; }
+                postRecord.images.push({ fileName: imgFileName, relativePath, origUrl: result.url });
                 STATE.stats.imagesDownloaded++;
                 updateHUDStats();
-                imgIndex++;
                 await sleep(200);
             }
         }
 
-        // --- STAHOVÁNÍ PŘÍLOH ---
-        if (settings.dlAttachments && attachments.length > 0) {
-            let attIndex = 1;
-            for (const att of attachments) {
-                const attFileName = `${datePrefix}_${postId}_att_${att.name}`;
-                const relativePath = `${STATE.baseFolder}/attachments/${attFileName}`;
-
-                updateHUDStatus(`Stahuji přílohu: ${att.name}...`);
-                await downloadFileGM(att.url, relativePath);
-
-                const attRecord = {
-                    name: att.name,
-                    fileName: attFileName,
-                    relativePath: `attachments/${attFileName}`,
-                    url: att.url
-                };
-                postRecord.attachments.push(attRecord);
-
-                if (postRecord.images.length === 0 && /\.(jpg|jpeg|png|webp|gif)$/i.test(att.name)) {
-                    postRecord.images.push({
-                        fileName: attFileName,
-                        relativePath: `attachments/${attFileName}`,
-                        origUrl: att.url
-                    });
+        // --- STAHOVÁNÍ PŘÍLOH A ODKAZŮ ---
+        const usedNames = new Set();
+        for (const att of attachments) {
+            if (att.kind === 'page' ? (!settings.dlLinkedPages && !settings.dlAttachments) : !settings.dlAttachments) continue;
+            if (!await canContinue()) return false;
+            updateHUDStatus(`Stahuji přílohu / odkaz: ${att.name}...`);
+            try {
+                const saved = await saveAttachment(att, datePrefix, postId, usedNames);
+                if (saved?.skipped) continue;
+                if (!saved) { fail(att.name); continue; }
+                postRecord.attachments.push(saved);
+                if (settings.dlImages && /\.(jpg|jpeg|png|webp|gif|avif|bmp)$/i.test(saved.fileName)) {
+                    postRecord.images.push({ fileName: saved.fileName, relativePath: saved.relativePath, origUrl: saved.url });
                 }
-
                 STATE.stats.attachmentsDownloaded++;
                 updateHUDStats();
-                attIndex++;
-                await sleep(200);
+            } catch (err) {
+                fail(att.name + ' (' + err.message + ')');
             }
+            await sleep(200);
         }
+        postRecord.contentHtml = localizeContent(contentEl, postUrl, postRecord);
 
         // --- STAHOVÁNÍ POSTU DO OFFLINE HTML S KOMENTÁŘI ---
         if (settings.dlPostsHtml) {
@@ -1142,15 +1349,20 @@
             const relativePath = `${STATE.baseFolder}/posts/${postHtmlFileName}`;
 
             updateHUDStatus(`Ukládám offline HTML postu...`);
-            await downloadTextFileGM(postHtmlContent, relativePath);
-
+            const htmlResult = await downloadTextFileGM(postHtmlContent, relativePath);
+            if (!htmlResult.ok) { fail(postHtmlFileName); }
+            else {
             postRecord.htmlPostPath = `posts/${postHtmlFileName}`;
             STATE.stats.postsDownloaded++;
             updateHUDStats();
+            }
         }
 
+        STATE.galleryCatalog = STATE.galleryCatalog.filter(p => p.id !== postId);
         STATE.galleryCatalog.push(postRecord);
-        addLog(`Post "${cleanTitle}" byl úspěšně zpracován (${comments.length} komentářů uloženo).`, 'success');
+        GM_setValue('patreon_catalog_' + STATE.creatorName + '_' + STATE.baseFolder, STATE.galleryCatalog);
+        addLog(`Post "${cleanTitle}" ${complete ? 'dokončen' : 'nedokončen'} (${comments.length} komentářů).`, complete ? 'success' : 'warn');
+        return complete;
     }
 
     // =========================================================================
@@ -1347,7 +1559,7 @@
 
             ${post.images.length > 0 ? `
                 <div class="post-gallery">
-                    ${post.images.map(img => `<img src="../${img.relativePath}" onerror="if(this.dataset.orig && this.src!==this.dataset.orig)this.src=this.dataset.orig;" data-orig="${img.origUrl || ''}" alt="Obrázek" loading="lazy">`).join('')}
+                    ${post.images.map(img => `<img src="../${escapeHtml(localPath(img.relativePath))}" onerror="if(this.dataset.orig && this.src!==this.dataset.orig)this.src=this.dataset.orig;" data-orig="${escapeHtml(img.origUrl || '')}" alt="Obrázek" loading="lazy">`).join('')}
                 </div>
             ` : ''}
 
@@ -1355,7 +1567,7 @@
                 <div class="attachments-box">
                     <div class="attachments-title">Přílohy ke stažení (${post.attachments.length})</div>
                     ${post.attachments.map(att => `
-                        <a href="../${att.relativePath}" class="att-item" download>
+                        <a href="../${escapeHtml(localPath(att.relativePath))}" class="att-item" ${att.fileName.endsWith('.html') ? '' : 'download'}>
                             📎 ${escapeHtml(att.name)}
                         </a>
                     `).join('')}
@@ -1386,7 +1598,7 @@
     // =========================================================================
     async function generateAndSaveGallery() {
         const creator = STATE.creatorName || 'Patreon Artist';
-        const catalogJson = JSON.stringify(STATE.galleryCatalog);
+        const catalogJson = JSON.stringify(STATE.galleryCatalog).replace(/</g, '\\u003c');
 
         const galleryHtml = `<!DOCTYPE html>
 <html lang="cs">
@@ -1777,7 +1989,7 @@
 
     <script>
         const CATALOG = ${catalogJson};
-        let currentFilterTag = 'ALL';
+        let currentFilterTag = 'all';
         let searchQuery = '';
         let currentSort = 'newest';
 
@@ -1905,6 +2117,7 @@
                     currentFilteredImages.push({
                         imgSrc: img.relativePath,
                         origUrl: img.origUrl || '',
+                        postId: post.id,
                         postTitle: post.title,
                         postDate: post.date,
                         postTags: post.tags,
@@ -1959,9 +2172,13 @@
         }
 
         function openLightboxForPost(post) {
+            if (!getPostImages(post).length) {
+                if (post.htmlPostPath) window.open(post.htmlPostPath, '_blank', 'noopener');
+                return;
+            }
             if (currentFilteredImages.length === 0) return;
             // Najdeme index prvního obrázku tohoto postu v seznamu
-            const targetIdx = currentFilteredImages.findIndex(x => x.postTitle === post.title);
+            const targetIdx = currentFilteredImages.findIndex(x => x.postId === post.id);
             currentImageIndex = targetIdx !== -1 ? targetIdx : 0;
             updateLightboxView();
             document.getElementById('lightbox').classList.add('open');
@@ -2111,7 +2328,8 @@
 </body>
 </html>`;
 
-        await downloadTextFileGM(galleryHtml, `${STATE.baseFolder}/gallery.html`);
+        const saved = await downloadTextFileGM(galleryHtml, `${STATE.baseFolder}/gallery.html`);
+        if (!saved.ok) { STATE.stats.errors++; addLog('Uložení galerie selhalo.', 'error'); }
     }
 
     function escapeHtml(str) {
