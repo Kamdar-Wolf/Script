@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Patreon Downloader & Offline Gallery
 // @namespace    https://patreon.com/
-// @version      2.0.0
+// @version      2.1.0
 // @description  Stahuje posty, plná rozlišení obrázků, přílohy a vytváří offline HTML galerii s moderním lightboxem ve stylu Patreonu.
 // @author       Kamdar
 // @match        https://www.patreon.com/*
@@ -58,7 +58,7 @@
         delayBetweenPosts: 1.5,
         customFolder: '',
         mode: 'sync', keyword: '', tagFilter: '', dateFrom: '', dateTo: '', selectedIds: '',
-        layout: 'legacy', reorganize: false, retries: 2, dlAV: true, centralGallery: true
+        layout: 'legacy', reorganize: false, retries: 2, dlAV: true, centralGallery: true, compactList: false
     }, GM_getValue(SETTINGS_KEY, {}));
 
     // 2.0 – local archive, checkpoint and transfer layer. Never changes the old folder layout by default.
@@ -291,7 +291,7 @@
                 const old=target.posts[id];
                 target.posts[id]={...p,...old,files:{...safeFiles,...old?.files}};
             }
-            target.pending=[...new Map([...(scope.pending||[]),...(target.pending||[])].filter(x=>x&&/^\d+$/.test(x.id)&&/^https:\/\/www\.patreon\.com\/posts\//.test(x.url)).map(x=>[x.id,x])).values()];
+            target.pending=[...new Map([...(scope.pending||[]),...(target.pending||[])].filter(x=>x&&/^\d+$/.test(x.id)&&extractPostId(x.url)===String(x.id)).map(x=>[x.id,x])).values()];
         }
         for(const [k,v] of Object.entries(data.legacy||{})) if(/^patreon_(history_|catalog_)/.test(k)&&Array.isArray(v)) {
             if(k.startsWith('patreon_history_')) GM_setValue(k,[...new Set([...v,...GM_getValue(k,[])])]);
@@ -313,7 +313,7 @@
     // =========================================================================
     function getCreatorInfo() {
         const creatorLink = document.querySelector('a[aria-label="Link to creator\'s page"]');
-        if (/^\/posts\//.test(location.pathname) && creatorLink) {
+        if (isPostDetail() && creatorLink) {
             const creatorPath = new URL(creatorLink.href).pathname.split('/').filter(Boolean).pop();
             if (creatorPath) {
                 STATE.creatorName = sanitizeFileName(creatorPath);
@@ -599,20 +599,36 @@
         padding: 8px;
         font-family: monospace;
         font-size: 11px;
-        max-height: 120px;
-        overflow-y: auto;
-        display: flex;
-        flex-direction: column;
-        gap: 4px;
+        height: 170px;
+        min-height: 130px;
+        max-height: 45vh;
+        flex: 0 0 auto;
+        resize: vertical;
+        overflow: auto;
+        display: block;
     }
     .pdl-log-line {
         line-height: 1.3;
-        word-break: break-all;
+        overflow-wrap: anywhere;
+        white-space: pre-wrap;
+        margin-bottom: 4px;
     }
     .pdl-log-info { color: #9ca3af; }
     .pdl-log-success { color: #10b981; }
     .pdl-log-warn { color: #f59e0b; }
     .pdl-log-error { color: #ef4444; }
+    .pdl-body > * { flex-shrink: 0; min-width: 0; }
+    .pdl-compact-on .pdl-compact-hidden { display:none !important; }
+    .pdl-compact-on .pdl-compact-card { content-visibility:auto; contain-intrinsic-size:auto 90px; }
+    #pdl-light-index { position:fixed;inset:0;z-index:99999980;background:#15171c;color:#eee;overflow:auto;padding:28px max(24px,6vw);font:15px system-ui; }
+    #pdl-light-index h2 {margin:0 0 10px;font-size:23px}
+    .pdl-light-row {display:flex;justify-content:space-between;gap:14px;padding:12px 0;border-bottom:1px solid #343943;max-width:1000px}
+    .pdl-light-row a {color:#b4d6ff;text-decoration:none;overflow-wrap:anywhere}
+    .pdl-light-row time {color:#abb2bd;white-space:nowrap}
+    #pdl-full-log {position:fixed;inset:5vh 5vw;z-index:100000001;background:#141518;color:#e5e7eb;border:1px solid #4b5563;border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:9px;box-shadow:0 0 0 100vmax #0009;font:13px system-ui;}
+    #pdl-full-log textarea {flex:1;min-height:0;resize:none;background:#0d0e11;color:#e5e7eb;border:1px solid #323540;border-radius:5px;padding:10px;font:12px monospace;white-space:pre-wrap;}
+    #pdl-full-log[hidden] {display:none!important}
+
     `;
 
     let hudEl = null;
@@ -699,6 +715,7 @@
                     <label>Opakování přenosu</label><input id="pdl-retries" class="pdl-input" type="number" min="0" max="4">
                     <label class="pdl-checkbox-label"><input id="pdl-dlAV" type="checkbox"> Video a audio (přímé soubory)</label>
                     <label class="pdl-checkbox-label"><input id="pdl-centralGallery" type="checkbox"> Centrální galerie všech autorů</label>
+                    <label class="pdl-checkbox-label"><input id="pdl-compactList" type="checkbox"> Odlehčený výpis (jen názvy a datumy)</label>
                 </div>
                 <div class="pdl-actions">
                     <button class="pdl-btn pdl-btn-secondary" id="pdl-backup">Export zálohy</button>
@@ -737,8 +754,12 @@
                 </div>
 
                 <div id="pdl-metrics" style="font-size:11px;color:#b9c1cd;line-height:1.55"></div>
+                <div class="pdl-actions">
+                    <button class="pdl-btn pdl-btn-secondary" id="pdl-log-open">Celý log</button>
+                    <button class="pdl-btn pdl-btn-secondary" id="pdl-log-copy">Kopírovat log</button>
+                </div>
                 <div class="pdl-logs" id="pdl-logs">
-                    <div class="pdl-log-line pdl-log-info">[Systém] Skript připraven (v2.0.0). Klikněte na Spustit.</div>
+                    <div class="pdl-log-line pdl-log-info">[Systém] Skript připraven (v2.1.0). Klikněte na Spustit.</div>
                 </div>
             </div>
         `;
@@ -788,10 +809,10 @@
             getCreatorInfo();
         });
 
-        for(const key of ['mode','selectedIds','keyword','tagFilter','dateFrom','dateTo','layout','retries','dlAV','centralGallery']) {
+        for(const key of ['mode','selectedIds','keyword','tagFilter','dateFrom','dateTo','layout','retries','dlAV','centralGallery','compactList']) {
             const el=document.getElementById('pdl-'+key);
             if(el.type==='checkbox') el.checked=settings[key]; else el.value=settings[key];
-            el.addEventListener('change',()=>{settings[key]=el.type==='checkbox'?el.checked:key==='retries'?Math.min(4,Math.max(0,Number(el.value)||0)):el.value;saveSettings();});
+            el.addEventListener('change',()=>{settings[key]=el.type==='checkbox'?el.checked:key==='retries'?Math.min(4,Math.max(0,Number(el.value)||0)):el.value;saveSettings();if(key==='compactList')configureCompact();});
         }
         document.getElementById('pdl-pick-root').onclick=pickArchiveRoot;
         document.getElementById('pdl-clear-root').onclick=async()=>{if(!STATE.isRunning){rootHandle=null;rootNeedsPermission=false;try{await storedHandle(null,true);}catch{}displayRoot();}};
@@ -799,9 +820,13 @@
         document.getElementById('pdl-import').onclick=()=>{if(!STATE.isRunning)document.getElementById('pdl-import-file').click();};
         document.getElementById('pdl-import-file').onchange=async e=>{try{if(STATE.isRunning)return;const f=e.target.files[0];if(!f)return;importBackup(JSON.parse(await f.text()));addLog('Záloha sloučena. Obnov stránku pro načtení nastavení.','success');}catch(err){addLog('Import: '+err.message,'error');}finally{e.target.value='';}};
         startBtn.disabled=true;
+        configureCompact();
+        document.getElementById('pdl-log-open').onclick=openFullLog;
+        document.getElementById('pdl-log-copy').onclick=copyFullLog;
         restoreRoot().finally(()=>{if(!STATE.isRunning)startBtn.disabled=false;});
         startBtn.addEventListener('click', () => {
             if (!STATE.isRunning) {
+                startBtn.disabled=true;
                 startScraping().catch(err=>{STATE.stats.errors++;addLog(err.message,'error');finishScraping();});
             } else if (STATE.isPaused) {
                 resumeScraping();
@@ -838,15 +863,45 @@
         }
     }
 
-    function addLog(msg, type = 'info') {
-        const logsContainer = document.getElementById('pdl-logs');
-        if (!logsContainer) return;
-        const line = document.createElement('div');
-        line.className = `pdl-log-line pdl-log-${type}`;
-        const time = new Date().toLocaleTimeString();
-        line.textContent = `[${time}] ${msg}`;
-        logsContainer.appendChild(line);
-        logsContainer.scrollTop = logsContainer.scrollHeight;
+    const sessionLog=['[Systém] Skript připraven (v2.1.0).'];
+    function addLog(msg,type='info'){
+        const text='['+new Date().toLocaleTimeString()+'] '+String(msg);
+        sessionLog.push(text);
+        const box=document.getElementById('pdl-logs');
+        if(box){
+            const follow=box.scrollHeight-box.scrollTop-box.clientHeight<25;
+            const line=document.createElement('div');
+            line.className='pdl-log-line pdl-log-'+type;line.textContent=text;
+            box.append(line);
+            if(box.children.length>400)box.firstElementChild?.remove();
+            if(follow)box.scrollTop=box.scrollHeight;
+        }
+        const modal=document.getElementById('pdl-full-log');
+        if(modal&&!modal.hidden){
+            const area=modal.querySelector('textarea');const follow=area.scrollHeight-area.scrollTop-area.clientHeight<25;
+            const top=area.scrollTop;
+            area.value=sessionLog.join('\n');area.scrollTop=follow?area.scrollHeight:top;
+        }
+    }
+    function openFullLog(){
+        let modal=document.getElementById('pdl-full-log');
+        if(!modal){
+            modal=document.createElement('section');modal.id='pdl-full-log';
+            const title=document.createElement('strong');title.textContent='Kompletní protokol této relace';
+            const area=document.createElement('textarea');area.readOnly=true;
+            const controls=document.createElement('div');controls.className='pdl-actions';
+            for(const [label,fn] of [['Kopírovat',copyFullLog],['Zavřít',()=>modal.hidden=true]]){
+                const b=document.createElement('button');b.type='button';b.className='pdl-btn pdl-btn-secondary';b.textContent=label;b.onclick=fn;controls.append(b);
+            }
+            modal.append(title,area,controls);document.body.append(modal);
+            modal.addEventListener('keydown',e=>{if(e.key==='Escape')modal.hidden=true;});
+        }
+        modal.hidden=false;
+        const area=modal.querySelector('textarea');area.value=sessionLog.join('\n');area.scrollTop=area.scrollHeight;area.focus();
+    }
+    async function copyFullLog(){
+        try{await navigator.clipboard.writeText(sessionLog.join('\n'));addLog('Celý protokol zkopírován.','success');}
+        catch{openFullLog();const area=document.querySelector('#pdl-full-log textarea');area.select();try{document.execCommand('copy');}catch{}}
     }
 
     // =========================================================================
@@ -879,14 +934,6 @@
         return downloadFileGM('data:'+mime+';charset=utf-8,'+encodeURIComponent(content),subpath);
     }
 
-    function extractPostId(raw) {
-        try {
-            const u=new URL(raw,'https://www.patreon.com');
-            if(u.hostname!=='www.patreon.com'&&u.hostname!=='patreon.com')return null;
-            return u.pathname.match(/^\/posts\/(?:[^/]*-)?(\d+)\/?$/)?.[1]||null;
-        }catch{return null;}
-    }
-
     // =========================================================================
     // 5. ZÍSKÁNÍ UNIKÁTNÍCH POSTŮ Z DOMU + SMALL/LARGE VARIANTY
     // =========================================================================
@@ -907,52 +954,210 @@
             .toLowerCase();
     }
 
-    function getUniquePostsFromPage() {
-        if (/^\/posts\//.test(location.pathname)) {
-            const id = extractPostId(location.origin + location.pathname);
-            if (id) return [{ id, url: location.origin + location.pathname,
-                title: document.querySelector('[data-tag="post-title"]')?.textContent.trim() || document.title }];
+    // Patreon currently uses both /posts/<slug>-ID and /<creator>/posts/<slug>-ID.
+    function postURL(raw) {
+        try {
+            const u=new URL(raw,'https://www.patreon.com');
+            if(u.protocol!=='https:'||!['www.patreon.com','patreon.com'].includes(u.hostname)||u.username||u.password||u.port)return null;
+            const m=u.pathname.match(/^\/(?:(?:cw|c|m)\/)?(?:[^/]+\/)?posts\/(?:[^/]*-)?(\d+)\/?$/i);
+            if(!m)return null;
+            u.hostname='www.patreon.com';u.search='';u.hash='';
+            return {id:m[1],url:u.href};
+        }catch{return null;}
+    }
+    function extractPostId(raw){return postURL(raw)?.id||null;}
+    function isPostDetail(){return !!postURL(location.href||location.origin+location.pathname);}
+    function isPostListing(){return !isPostDetail()&&/\/posts\/?$/i.test(location.pathname);}
+    function markVariants(posts){
+        if(settings.preferLargeVariants){
+            const large=new Set(posts.filter(p=>isLargeVariant(p.title)).map(p=>getBaseTitle(p.title)));
+            posts.forEach(p=>{p.skipSmall=isSmallVariant(p.title)&&large.has(getBaseTitle(p.title));});
+        }else posts.forEach(p=>p.skipSmall=false);
+        return posts;
+    }
+    function collectVisiblePosts(doc=document){
+        const unique=new Map();
+        const add=(raw,title,date='')=>{
+            const parsed=postURL(raw);
+            if(!parsed)return;
+            const old=unique.get(parsed.id);
+            if(!old)unique.set(parsed.id,{...parsed,title:title||'',date:date||''});
+            else {if(!old.title&&title)old.title=title;if(!old.date&&date)old.date=date;}
+        };
+        const cards=Array.from(doc.querySelectorAll('[data-tag="post-card"]'));
+        for(const card of cards){
+            const title=card.querySelector('[data-tag="post-title"]');
+            const titleLink=title?.matches?.('a[href]')?title:title?.querySelector('a[href]');
+            const date=card.querySelector('[data-tag="post-published-at"]');
+            const dateLink=date?.matches?.('a[href]')?date:date?.querySelector('a[href]');
+            const href=titleLink?.getAttribute('href')||dateLink?.getAttribute('href');
+            if(href)add(href,title?.textContent.trim(),date?.textContent.trim());
         }
-        const links = Array.from(document.querySelectorAll('a[data-tag="post-title"], a[data-tag="post-published-at"], a[href*="/posts/"]'));
-        const unique = [];
-        const seenInDOM = new Set();
-
-        for (const a of links) {
-            if (!a.href || !/^https:\/\/www\.patreon\.com\/posts\//.test(a.href)) continue;
-            const cleanUrl = a.href.split('?')[0];
-            const postId = extractPostId(cleanUrl);
-            if (!postId) continue;
-
-            if (cleanUrl.endsWith('/posts') || cleanUrl.endsWith('/posts/')) continue;
-
-            if (!seenInDOM.has(postId)) {
-                seenInDOM.add(postId);
-                const title = (a.textContent || '').trim();
-                unique.push({ id: postId, url: cleanUrl, title: title });
+        // Older layouts: use title/date links, then post links only if no primary cards exist.
+        if(!unique.size){
+            const links=doc.querySelectorAll('a[data-tag="post-title"], [data-tag="post-title"] a[href], a[data-tag="post-published-at"], [data-tag="post-published-at"] a[href]');
+            for(const a of links){
+                const date=a.getAttribute('data-tag')==='post-published-at'||a.closest?.('[data-tag="post-published-at"]');
+                add(a.getAttribute('href')||a.href,date?'':a.textContent.trim(),date?a.textContent.trim():'');
             }
         }
-
-        // Pokud je zapnuto ignorování (small) při existenci (large):
-        if (settings.preferLargeVariants) {
-            // Seskupíme tituly
-            const baseMap = new Map();
-            unique.forEach(p => {
-                const base = getBaseTitle(p.title);
-                if (!baseMap.has(base)) baseMap.set(base, []);
-                baseMap.get(base).push(p);
-            });
-
-            unique.forEach(p => {
-                const base = getBaseTitle(p.title);
-                const group = baseMap.get(base) || [];
-                const hasLargeInGroup = group.some(x => isLargeVariant(x.title));
-                if (isSmallVariant(p.title) && hasLargeInGroup) {
-                    p.skipSmall = true;
-                }
-            });
+        if(!unique.size)for(const a of doc.querySelectorAll('a[href*="/posts/"]'))add(a.getAttribute('href')||a.href,a.textContent.trim());
+        return markVariants([...unique.values()]);
+    }
+    let compactObserver=null,compactTimer=null,lightFeed=null;
+    function applyCompactCards(){
+        if(!settings.compactList||!isPostListing()||lightFeed?.active)return;
+        for(const card of document.querySelectorAll('[data-tag="post-card"]')){
+            const title=card.querySelector('[data-tag="post-title"]'),date=card.querySelector('[data-tag="post-published-at"]');
+            if(!title||!date)continue;
+            const keep=new Set([card,title,date]);
+            for(const item of [title,date])for(let n=item.parentElement;n&&n!==card;n=n.parentElement)keep.add(n);
+            for(const n of keep){
+                if(n===title||n===date)continue;
+                for(const child of n.children)child.classList.toggle('pdl-compact-hidden',!keep.has(child));
+            }
+            card.classList.add('pdl-compact-card');
         }
-
-        return unique;
+    }
+    function configureCompact(){
+        if(compactObserver){compactObserver.disconnect();compactObserver=null;}
+        clearTimeout(compactTimer);
+        if(!settings.compactList||!isPostListing()){
+            document.documentElement.classList.remove('pdl-compact-on');
+            document.querySelectorAll('.pdl-compact-hidden,.pdl-compact-card').forEach(el=>el.classList.remove('pdl-compact-hidden','pdl-compact-card'));
+            closeLightIndex();
+            return;
+        }
+        document.documentElement.classList.add('pdl-compact-on');
+        applyCompactCards();
+        if(typeof MutationObserver!=='undefined'){
+            compactObserver=new MutationObserver(records=>{
+                if(!records.some(r=>[...r.addedNodes].some(n=>n.nodeType===1&&!n.closest?.('#patreon-dl-hud,#pdl-light-index,#pdl-full-log'))))return;
+                clearTimeout(compactTimer);compactTimer=setTimeout(applyCompactCards,150);
+            });
+            compactObserver.observe(document.body,{childList:true,subtree:true});
+        }
+    }
+    function closeLightIndex(){document.getElementById('pdl-light-index')?.remove();lightFeed=null;}
+    function creatorCampaignId(doc=document){
+        // Use the creator-world entity, not the signed-in user's separate campaignId.
+        for(const script of doc.querySelectorAll('script')){
+            const t=(script.textContent||'').replace(/\\+"/g,'"');
+            const m=t.match(/"surface"\s*:\s*"creator_world"\s*,\s*"entities"\s*:\s*\{\s*"campaignId"\s*:\s*"?(\d+)"?/);
+            if(m)return m[1];
+        }
+        return null;
+    }
+    function apiURL(campaignId){
+        const u=new URL('/api/posts','https://www.patreon.com');
+        u.searchParams.set('filter[campaign_id]',campaignId);
+        u.searchParams.set('filter[is_draft]','false');
+        u.searchParams.set('fields[post]','title,published_at,url');
+        u.searchParams.set('page[count]','25');
+        u.searchParams.set('sort','-published_at');
+        u.searchParams.set('json-api-version','1.0');
+        return u.href;
+    }
+    function parseIndexPage(payload,requested,campaignId){
+        if(!Array.isArray(payload?.data))throw new Error('Neplatná odpověď indexu');
+        const posts=[];
+        for(const item of payload.data){
+            const a=item?.attributes;
+            if(item?.type!=='post'||!/^\d+$/.test(String(item.id))||typeof a?.title!=='string')continue;
+            const parsed=postURL(a.url)||postURL('https://www.patreon.com/posts/'+item.id);
+            if(parsed.id!==String(item.id))continue;
+            const campaign=item.relationships?.campaign?.data?.id;
+            if(campaign&&String(campaign)!==String(campaignId))throw new Error('Index patří jinému autorovi');
+            posts.push({...parsed,title:a.title,date:typeof a.published_at==='string'?a.published_at.slice(0,10):''});
+        }
+        if(payload.data.length&&!posts.length)throw new Error('Index neobsahuje nadpisy příspěvků');
+        let next=payload.links?.next;
+        if(next&&typeof next==='object')next=next.href;
+        if(!next){
+            const cursor=payload.meta?.pagination?.cursors?.next??payload.meta?.pagination?.next_cursor;
+            if(cursor){const u=new URL(requested);u.searchParams.set('page[cursor]',String(cursor));next=u.href;}
+        }
+        if(next){
+            const u=new URL(next,requested);
+            if(u.origin!=='https://www.patreon.com'||u.pathname!=='/api/posts')throw new Error('Neplatný odkaz na další stránku indexu');
+            const existing=u.searchParams.get('filter[campaign_id]');
+            if(existing&&existing!==String(campaignId))throw new Error('Další stránka patří jinému autorovi');
+            u.searchParams.set('filter[campaign_id]',String(campaignId));
+            u.searchParams.set('fields[post]','title,published_at,url');
+            next=u.href;
+        }
+        return {posts,next:next||null};
+    }
+    async function fetchIndexPage(url,campaignId){
+        const res=await fetch(url,{credentials:'include',headers:{Accept:'application/json'},signal:AbortSignal.timeout(20000)});
+        if(!res.ok)throw new Error('HTTP '+res.status);
+        return parseIndexPage(await res.json(),url,campaignId);
+    }
+    function renderLightIndex(posts){
+        let section=document.getElementById('pdl-light-index');
+        if(!section){
+            section=document.createElement('section');section.id='pdl-light-index';
+            const header=document.createElement('h2');header.textContent='Odlehčený výpis příspěvků';
+            const info=document.createElement('p');info.id='pdl-light-count';
+            const list=document.createElement('div');list.id='pdl-light-rows';
+            section.append(header,info,list);document.body.append(section);
+        }
+        const list=section.querySelector('#pdl-light-rows');
+        const fragment=document.createDocumentFragment();
+        for(const p of posts){
+            if(lightFeed.rendered.has(p.id))continue;
+            const row=document.createElement('div');row.className='pdl-light-row';
+            const a=document.createElement('a');a.href=p.url;a.textContent=p.title||('Příspěvek '+p.id);a.target='_blank';a.rel='noopener';
+            const d=document.createElement('time');d.textContent=p.date||'—';
+            row.append(a,d);fragment.append(row);lightFeed.rendered.add(p.id);
+        }
+        list.append(fragment);
+        section.querySelector('#pdl-light-count').textContent=lightFeed.posts.size+' nalezených · pouze nadpisy a datumy; detail se načítá při archivaci.';
+    }
+    async function openLightFeed(){
+        if(!settings.compactList||!isPostListing()||location.search)return false;
+        const id=creatorCampaignId();
+        if(!id){addLog('Odlehčený index: ID autora nenalezeno, použiji kompaktní zobrazení Patreonu.','warn');return false;}
+        try{
+            const visible=collectVisiblePosts(),url=apiURL(id);
+            const first=await fetchIndexPage(url,id);
+            if(STATE.shouldStop)return false;
+            if(!first.posts.length||(visible.length&&!first.posts.some(p=>visible.some(v=>v.id===p.id))))throw new Error('Index neodpovídá otevřenému výpisu');
+            if(!first.next&&visible.length>first.posts.length)throw new Error('Index neobsahuje všechny načtené položky');
+            lightFeed={active:true,campaignId:id,posts:new Map(),next:first.next,seen:new Set([url]),rendered:new Set(),emptyPages:0};
+            for(const p of [...first.posts,...visible])if(!lightFeed.posts.has(p.id))lightFeed.posts.set(p.id,p);
+            renderLightIndex([...lightFeed.posts.values()]);
+            addLog('Odlehčený index aktivní: další stránky bez obrázků a komentářů.','success');
+            return true;
+        }catch(e){addLog('Odlehčený index se nepodařilo načíst ('+e.message+'). Použiji běžné načítání se skrytými těžkými bloky.','warn');return false;}
+    }
+    async function nextLightPage(){
+        if(!lightFeed?.active)return false;
+        if(!lightFeed.next)return false;
+        const url=lightFeed.next;
+        if(lightFeed.seen.has(url)){addLog('Opakovaný kurzor indexu – přecházím na běžný výpis.','warn');closeLightIndex();configureCompact();return await triggerLoadMore();}
+        try{
+            const page=await fetchIndexPage(url,lightFeed.campaignId);
+            if(STATE.shouldStop)return false;
+            lightFeed.seen.add(url);lightFeed.next=page.next;
+            const fresh=page.posts.filter(p=>!lightFeed.posts.has(p.id));
+            page.posts.forEach(p=>lightFeed.posts.set(p.id,p));renderLightIndex(fresh);
+            lightFeed.emptyPages=fresh.length?0:lightFeed.emptyPages+1;
+            if(lightFeed.emptyPages>=12&&page.next)throw new Error('Dvanáct stránek bez nových ID');
+            if(!fresh.length && page.next){addLog('Index: stránka obsahuje již známé příspěvky; pokračuji v historii.','info');}
+            return !!fresh.length||!!page.next;
+        }catch(e){
+            addLog('Index přerušen ('+e.message+'), pokračuji běžným výpisem.','warn');
+            closeLightIndex();configureCompact();return await triggerLoadMore();
+        }
+    }
+    function getUniquePostsFromPage(){
+        if(isPostDetail()){
+            const p=postURL(location.href||location.origin+location.pathname);
+            return [{...p,title:document.querySelector('[data-tag="post-title"]')?.textContent.trim()||document.title,date:''}];
+        }
+        if(lightFeed?.active)return markVariants([...lightFeed.posts.values()]);
+        return collectVisiblePosts();
     }
 
     // =========================================================================
@@ -973,16 +1178,16 @@
         migrateCatalog(activeScope,GM_getValue('patreon_catalog_'+STATE.creatorName+'_'+STATE.baseFolder,[]));
         STATE.galleryCatalog=Object.values(activeScope.posts).map(p=>p.record).filter(Boolean);
         const queue=new Map();
-        const single=/^\/posts\//.test(location.pathname);
+        const single=isPostDetail();
         if(settings.mode==='current'&&!single) {addLog('Otevři konkrétní příspěvek.','warn');await finishScraping();return;}
         if(settings.mode==='selected'){
             for(const t of settings.selectedIds.split(/[\s,;]+/).filter(Boolean)){
                 const id=/^\d+$/.test(t)?t:extractPostId(t);
-                if(id)queue.set(id,{id,url:'https://www.patreon.com/posts/'+id,title:''});
+                if(id)queue.set(id,{id,url:postURL(t)?.url||'https://www.patreon.com/posts/'+id,title:''});
             }
             if(!queue.size){addLog('Zadej alespoň jedno platné ID příspěvku.','warn');await finishScraping();return;}
         }else{
-            for(const p of activeScope.pending||[]) if(!single&&/^https:\/\/www\.patreon\.com\/posts\//.test(p.url))queue.set(p.id,p);
+            for(const p of activeScope.pending||[]) if(!single&&extractPostId(p.url)===String(p.id))queue.set(p.id,p);
         }
         document.getElementById('pdl-btn-start').disabled=true;
         document.getElementById('pdl-btn-pause').disabled=false;
@@ -991,9 +1196,17 @@
         const syncTimer=setInterval(downloadMetrics,1000);
         try{
             let more=true;
+            if(settings.mode!=='selected'&&!single&&settings.compactList){
+                // Leave a previously completed feed visible, but start a clean pagination session.
+                closeLightIndex();configureCompact();
+                updateHUDStatus('Načítám odlehčený seznam…');
+                await openLightFeed();
+            }
             while(more&&!STATE.shouldStop){
                 if(settings.mode!=='selected')for(const p of getUniquePostsFromPage())queue.set(p.id,p);
+                markVariants([...queue.values()]);
                 run.known=queue.size;updateHUDStats();
+                addLog('Nalezeno '+run.known+' unikátních příspěvků; zpracováno '+run.finished+'.','info');
                 // queue saved before transfer, and each individual file is checkpointed.
                 activeScope.pending=[...new Map([...(activeScope.pending||[]),...[...queue.values()].filter(p=>!STATE.processedInCurrentSession.has(p.id))].map(p=>[p.id,p])).values()];
                 persistArchive();
@@ -1022,6 +1235,10 @@
                 if(single||settings.mode==='selected'||STATE.shouldStop)break;
                 updateHUDStatus('Načítám další příspěvky…');
                 more=await triggerLoadMore();
+            }
+        if(!run.known&&!STATE.shouldStop){
+                STATE.stats.errors++;
+                addLog('Nenalezen žádný příspěvek. Otevři výpis autora (/posts) nebo detail příspěvku. Pokud se karty ještě načítají, spusť znovu.','error');
             }
         }finally{clearInterval(syncTimer);await finishScraping();}
     }
@@ -1060,7 +1277,7 @@
             document.getElementById('pdl-btn-start').disabled=false;
             document.getElementById('pdl-btn-pause').disabled=true;
             document.getElementById('pdl-btn-stop').disabled=true;
-            updateHUDStatus(STATE.shouldStop?'Zastaveno – fronta uložena':(activeScope?.pending?.length||STATE.stats.errors)?'Dokončeno – chyby pokusů: '+STATE.stats.errors+', zbývá: '+(activeScope?.pending?.length||0):'Hotovo!',STATE.shouldStop?null:100);
+            updateHUDStatus(STATE.shouldStop?'Zastaveno – fronta uložena':!run.known?'Nenalezen žádný příspěvek':(activeScope?.pending?.length||STATE.stats.errors)?'Dokončeno – chyby pokusů: '+STATE.stats.errors+', zbývá: '+(activeScope?.pending?.length||0):'Hotovo!',STATE.shouldStop?null:100);
             addLog('Zpracováno '+run.finished+'; převzato '+run.reused+'; změněno '+run.updated+'; chyby '+STATE.stats.errors,STATE.stats.errors?'warn':'success');
         }
     }
@@ -1069,7 +1286,8 @@
     // 7. SPOLEHLIVÉ NAČÍTÁNÍ DALŠÍCH STRÁNEK (LOAD MORE & INFINITE SCROLL)
     // =========================================================================
     async function triggerLoadMore() {
-        const startCount = getUniquePostsFromPage().length;
+        if(lightFeed?.active)return nextLightPage();
+        const startIds = new Set(collectVisiblePosts().map(p=>p.id));
 
         const clickables = Array.from(document.querySelectorAll('button, a, div[role="button"], span[role="button"], [data-tag*="load-more"]'));
         const loadMoreBtn = clickables.find(el => {
@@ -1080,7 +1298,7 @@
             const isLoadMore = txt === 'load more' || txt.includes('load more') || txt.includes('načíst další') ||
                                aria.includes('load more') || aria.includes('loading more') ||
                                tag.includes('load-more');
-            const isComment = txt.includes('comment') || txt.includes('reply') || txt.includes('replies');
+            const isComment = /comment|reply|replies/.test(txt+' '+aria+' '+tag) || !!el.closest('[data-tag=content-card-comment-thread-container]');
             return isLoadMore && !isComment;
         });
 
@@ -1108,9 +1326,10 @@
         for (let t = 1; t <= 20; t++) {
             if(STATE.shouldStop)return false;
             await sleep(500);
-            const currentCount = getUniquePostsFromPage().length;
-            if (currentCount > startCount) {
-                addLog(`Úspěšně načteno dalších ${currentCount - startCount} postů (celkem na stránce: ${currentCount}).`, 'success');
+            const current=collectVisiblePosts();
+            const added=current.filter(p=>!startIds.has(p.id)&&!STATE.processedInCurrentSession.has(p.id)).length;
+            if (added>0) {
+                addLog(`Načteno dalších ${added} postů (aktuálně na stránce: ${current.length}).`, 'success');
                 return true;
             }
             if (t % 4 === 0) {
