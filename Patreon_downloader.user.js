@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Patreon Downloader & Offline Gallery
 // @namespace    https://patreon.com/
-// @version      2.2.1
+// @version      2.2.2
 // @description  Stahuje posty, plná rozlišení obrázků, přílohy a vytváří offline HTML galerii s moderním lightboxem ve stylu Patreonu.
 // @author       Kamdar
 // @match        https://www.patreon.com/*
@@ -479,8 +479,8 @@
         overflow: hidden;
         transition: transform 0.25s ease, opacity 0.25s ease;
     }
-    #patreon-dl-hud.minimized {
-        transform: translateY(calc(100% - 46px));
+    #patreon-dl-hud.minimized .pdl-body {
+        display: none;
     }
     #patreon-dl-hud * {
         box-sizing: border-box;
@@ -721,6 +721,7 @@
 
         hudEl = document.createElement('div');
         hudEl.id = 'patreon-dl-hud';
+        hudEl.classList.add('minimized');
         hudEl.innerHTML = `
             <div class="pdl-header" id="pdl-header-toggle">
                 <h3>
@@ -732,10 +733,10 @@
                 </h3>
                 <div class="pdl-header-btns">
                     <button class="pdl-btn-icon" id="pdl-btn-reset-hist" title="Resetovat historii staženého pro tohoto tvůrce">🔄</button>
-                    <button class="pdl-btn-icon" id="pdl-btn-toggle" title="Minimalizovat/Maximalizovat">▾</button>
+                    <button class="pdl-btn-icon" id="pdl-btn-toggle" title="Rozbalit panel" aria-expanded="false" aria-controls="pdl-body">▴</button>
                 </div>
             </div>
-            <div class="pdl-body">
+            <div class="pdl-body" id="pdl-body">
                 <div class="pdl-checkbox-group">
                     <label class="pdl-checkbox-label">
                         <input type="checkbox" id="pdl-opt-img" ${settings.dlImages ? 'checked' : ''}>
@@ -841,7 +842,7 @@
                     <button class="pdl-btn pdl-btn-secondary" id="pdl-log-copy">Kopírovat log</button>
                 </div>
                 <div class="pdl-logs" id="pdl-logs">
-                    <div class="pdl-log-line pdl-log-info">[Systém] Skript připraven (v2.2.1). Klikněte na Spustit.</div>
+                    <div class="pdl-log-line pdl-log-info">[Systém] Skript připraven (v2.2.2). Klikněte na Spustit.</div>
                 </div>
             </div>
         `;
@@ -859,8 +860,10 @@
         const resetHistBtn = document.getElementById('pdl-btn-reset-hist');
 
         function toggleMinimize() {
-            hudEl.classList.toggle('minimized');
-            toggleBtn.textContent = hudEl.classList.contains('minimized') ? '▴' : '▾';
+            const minimized = hudEl.classList.toggle('minimized');
+            toggleBtn.textContent = minimized ? '▴' : '▾';
+            toggleBtn.title = minimized ? 'Rozbalit panel' : 'Sbalit panel';
+            toggleBtn.setAttribute('aria-expanded', String(!minimized));
         }
 
         header.addEventListener('click', (e) => {
@@ -946,7 +949,7 @@
         }
     }
 
-    const sessionLog=['[Systém] Skript připraven (v2.2.1).'];
+    const sessionLog=['[Systém] Skript připraven (v2.2.2).'];
     function addLog(msg,type='info'){
         const text='['+new Date().toLocaleTimeString()+'] '+String(msg);
         sessionLog.push(text);
