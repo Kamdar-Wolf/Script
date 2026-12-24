@@ -2,6 +2,8 @@
 // For a new installation no code edit is necessary. A folder in My Drive is created automatically.
 // Optional: enter an existing folder ID or its Google Drive URL, or change the default name.
 const PDL_FOLDER_ID = '';
+// Optional: paste the deployed web app /exec URL if automatic detection fails.
+const PDL_WEB_APP_URL = '';
 const PDL_DEFAULT_FOLDER = 'Patreon-archiv';
 const PDL_FOLDER_MIME = 'application/vnd.google-apps.folder';
 const PDL_FIELDS = 'id,name,mimeType,size,sha256Checksum,trashed,capabilities(canAddChildren,canEdit)';
@@ -16,9 +18,11 @@ function pdlFolderId_(value) {
   return id;
 }
 function pdlSetupEndpoint_() {
-  const url = ScriptApp.getService().getUrl();
+  const manual = String(PDL_WEB_APP_URL || '').trim();
+  const detected = String(ScriptApp.getService().getUrl() || '').trim();
+  const url = manual || detected;
   if (!url || !/^https:\/\/script\.google\.com\/(?:macros(?:\/u\/\d+)?|a\/macros\/[^/]+)\/s\/[\w-]+\/exec$/.test(url)) {
-    throw new Error('Nejdřív projekt nasaď jako webovou aplikaci (Spustit jako: Já; Přístup: Kdokoli). Poté spusť setupPatreonDrive znovu.');
+    throw new Error(manual ? 'PDL_WEB_APP_URL není platná adresa webové aplikace /exec.' : 'Automatická detekce URL selhala (' + (detected ? 'neočekávaný formát URL' : 'prázdná URL') + '). Projekt nasaď jako webovou aplikaci nebo vlož její adresu /exec do PDL_WEB_APP_URL v Code.gs a spusť setupPatreonDrive znovu.');
   }
   // The actual public endpoint must respond without any Google login or secret.
   // This detects the most common bad deployment before handing out a pairing code.
