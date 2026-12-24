@@ -8,20 +8,25 @@ const sha = value => crypto.createHash('sha256').update(value).digest('hex');
 const rootId = 'fakeRootId12345', token = 'a'.repeat(64);
 const pair = {endpoint:'https://script.google.com/macros/s/fakeEndpoint/exec', token,rootId,rootName:'Test'};
 const files = new Map(), sessions = new Map();
-let localDownloads=0, calls=0, lost=false, rejectAuth=false;
+let localDownloads=0, calls=0, lost=false, rejectAuth=false, rejectLogin=false, redirectReply=false;
+const selectors=new Map(), answers=[];
 const storage=new Map([['patreon_dl_settings',{storageTarget:'drive',retries:1}],['patreon_drive_pair_v1',pair]]);
 const ctx = {URL,Blob,TextEncoder,crypto:crypto.webcrypto,console,setTimeout,clearTimeout,location:new URL('https://www.patreon.com/Rukis/posts'),
- document:{readyState:'loading',getElementById(){return null}},window:{addEventListener(){}},
+ document:{readyState:'loading',getElementById(id){return selectors.get(id)||null}},window:{addEventListener(){}},prompt(){return answers.shift()??null},
  GM_getValue:(k,d)=>storage.get(k)??d, GM_setValue:(k,v)=>storage.set(k,v),
  GM_listValues:()=>[...storage.keys()],
  GM_download(o){localDownloads++;queueMicrotask(()=>o.onload({}));return {}},
  GM_xmlhttpRequest(o){
    calls++;
    (async()=>{
+    if(o.method==='GET'){assert.equal(o.url,'https://script.googleusercontent.com/macros/echo?mock=1');assert.equal(o.data,undefined);return o.onload({status:200,responseText:JSON.stringify({ok:true,version:1,rootId,rootName:'Test'})});}
     if(o.method==='POST'){
       assert.equal(o.url,pair.endpoint);assert.equal(o.anonymous,true);
+      assert.match(o.headers['Content-Type'],/^text\/plain/);
       const req=JSON.parse(o.data);
       const respond=x=>o.onload({status:200,responseText:JSON.stringify(x)});
+      if(rejectLogin)return o.onload({status:200,finalUrl:'https://accounts.google.com/ServiceLogin',responseText:'<html>Sign in</html>'});
+      if(redirectReply){redirectReply=false;return o.onload({status:302,responseHeaders:'Location: https://script.googleusercontent.com/macros/echo?mock=1\r\n'});}
       if(rejectAuth||req.token!==token)return respond({ok:false,code:'AUTH'});
       if(req.action==='ping')return respond({ok:true,version:1,rootId,rootName:'Test'});
       assert.equal(req.rootId,rootId);
@@ -50,11 +55,29 @@ const ctx = {URL,Blob,TextEncoder,crypto:crypto.webcrypto,console,setTimeout,cle
  }
 };
 vm.createContext(ctx);
-const client=fs.readFileSync(path.join(base,'../Patreon_downloader.user.js'),'utf8').replace(/\}\)\(\);\s*$/,`globalThis.t={settings,STATE,scopeFor,archiveTarget,getHistoryStorageKey,saveBlobOrGM,downloadTextFileGM,downloadFileGM,checkDrive,assertDriveReady,backupData,buildDriveCatalog,validDriveEndpoint,driveSessionURL,setPair:p=>drivePair=p,setFast:()=>sleep=async()=>{}};})();`);
+const client=fs.readFileSync(path.join(base,'../Patreon_downloader.user.js'),'utf8').replace(/\}\)\(\);\s*$/,`globalThis.t={settings,STATE,scopeFor,archiveTarget,getHistoryStorageKey,saveBlobOrGM,downloadTextFileGM,downloadFileGM,checkDrive,assertDriveReady,backupData,buildDriveCatalog,validDriveEndpoint,parseDrivePairCode,driveResponseError,pairGoogleDrive,testGoogleDrive,driveSessionURL,setPair:p=>drivePair=p,setFast:()=>sleep=async()=>{}};})();`);
 vm.runInContext(client,ctx);
 async function testClient(){
  const t=ctx.t;t.setFast();t.STATE.creatorName='Creator';t.STATE.baseFolder='Patreon/Creator';
  await t.assertDriveReady();
+ const code='PDL2|'+pair.endpoint+'|'+token;
+ assert.equal(t.parseDrivePairCode('[12:34] '+code).endpoint,pair.endpoint);
+ assert.equal(t.parseDrivePairCode('PDL2|https://evil.test/macros/s/a/exec|'+token),null);
+ assert.equal(t.parseDrivePairCode(code+'a'),null);
+ assert.equal(t.validDriveEndpoint(' https://script.google.com/macros/u/0/s/fake/exec '),'https://script.google.com/macros/u/0/s/fake/exec');
+ redirectReply=true;await t.assertDriveReady(); // Redirect result is read without a secret.
+ rejectLogin=true;await assert.rejects(t.assertDriveReady(),/Přístup: Kdokoli/);rejectLogin=false;
+ t.setPair(null);
+ selectors.set('pdl-storageTarget',{value:'local'});
+ selectors.set('pdl-drive-status',{style:{},textContent:''});
+ selectors.set('pdl-btn-start',{disabled:false});
+ answers.push(code);
+ await t.pairGoogleDrive();
+ assert.equal(t.archiveTarget(),'drive:'+rootId);
+ assert.match(selectors.get('pdl-drive-status').textContent,/spárován/);
+ await t.testGoogleDrive();
+ assert.match(selectors.get('pdl-drive-status').textContent,/v pořádku/);
+ assert.equal(answers.length,0);
  assert.equal(t.archiveTarget(),'drive:'+rootId);
  const cloudScope=t.scopeFor('Creator','Patreon/Creator');cloudScope.posts['1']={record:{title:'<test>',date:'today',dateIso:'2026-01-01'},complete:true,files:{}};
  const cloudHistory=t.getHistoryStorageKey();
@@ -82,9 +105,10 @@ async function testClient(){
 function testServer(){
  const props = new Map([['PDL_ROOT',rootId],['PDL_SECRET_HASH',sha(token)]]);
  const root={id:rootId,mimeType:'application/vnd.google-apps.folder',name:'Test',capabilities:{canAddChildren:true}};
- const tree=[root];let fetches=0,seq=0;
- const server={console,Utilities:{DigestAlgorithm:{SHA_256:'sha'},Charset:{UTF_8:'utf8'},computeDigest:(alg,s)=>[...crypto.createHash('sha256').update(s).digest()]},
- PropertiesService:{getScriptProperties:()=>({getProperty:k=>props.get(k)})},
+ const tree=[root];let fetches=0,seq=0,folderCreates=0,deployed=true,publicDeployment=true;
+ const setupLogs=[];
+ const server={console:{log:s=>setupLogs.push(s)},Drive:{},ScriptApp:{getService:()=>({getUrl:()=>deployed?pair.endpoint:null})},UrlFetchApp:{fetch:()=>({getResponseCode:()=>200,getContentText:()=>publicDeployment?JSON.stringify({service:'Patreon Drive Bridge',version:2}):'<html>Sign in</html>'})},DriveApp:{getRootFolder:()=>({getFoldersByName:()=>({hasNext:()=>false}),createFolder:()=>{folderCreates++;return {getId:()=>rootId}}})},Utilities:{DigestAlgorithm:{SHA_256:'sha'},Charset:{UTF_8:'utf8'},computeDigest:(alg,s)=>[...crypto.createHash('sha256').update(s).digest()],getUuid:()=>crypto.randomUUID()},
+ PropertiesService:{getScriptProperties:()=>({getProperty:k=>props.get(k),setProperties:obj=>Object.entries(obj).forEach(([k,v])=>props.set(k,v)),deleteProperty:k=>props.delete(k)})},
  ContentService:{MimeType:{JSON:'json'},createTextOutput(text){return {setMimeType(){return JSON.parse(text)}}}},
  LockService:{getScriptLock(){return {tryLock(){return true},hasLock(){return true},releaseLock(){}}}}};
  vm.createContext(server);
@@ -99,7 +123,7 @@ function testServer(){
    if(u.searchParams.has('q')){
      const q=u.searchParams.get('q');const m=q.match(/^'([^']+)' in parents and name = '([^']+)'/);assert(m);return {files:tree.filter(f=>f.parents?.includes(m[1])&&f.name===m[2])};
    }
-   return tree.find(f=>f.id===u.pathname.split('/').pop());
+   return u.pathname.endsWith('/root')?root:tree.find(f=>f.id===u.pathname.split('/').pop());
  });
  server.test.setFetch((url,method,data,headers)=>{assert.equal(method,'patch');assert.equal(headers['X-Upload-Content-Length'],'10');return {getAllHeaders(){return {Location:'https://www.googleapis.com/upload/drive/v3/files?upload_id=mock'}}}});
  const call=(req)=>server.doPost({postData:{contents:JSON.stringify(req)}});
@@ -115,6 +139,20 @@ function testServer(){
  tree.push({...tree[2],id:'duplicate12345'});
  assert.equal(call(req).code,'DUPLICATE');
  props.delete('PDL_SECRET_HASH');assert.equal(call(req).code,'AUTH');
+ // A bad deployment is caught before a code can be issued or the user's folder changes.
+ deployed=false;assert.throws(()=>server.setupPatreonDrive(),/nasaď/);deployed=true;
+ publicDeployment=false;assert.throws(()=>server.setupPatreonDrive(),/veřejné/);publicDeployment=true;
+ assert.equal(folderCreates,0);assert.equal(props.has('PDL_SECRET_HASH'),false);
+ server.setupPatreonDrive();assert.equal(folderCreates,0); // previous folder remains selected
+ let line=setupLogs.find(x=>x.startsWith('PDL2|'));assert(line);
+ let newToken=line.split('|')[2];assert.equal(props.get('PDL_SECRET_HASH'),sha(newToken));assert.equal(call({action:'ping',token:newToken}).rootId,rootId);
+ assert.equal(call({action:'ping',token}).code,'AUTH');
+ props.delete('PDL_ROOT');props.delete('PDL_SECRET_HASH');setupLogs.length=0;
+ assert.equal(call({action:'ping',token}).code,'NOT_SETUP');
+ server.setupPatreonDrive();assert.equal(folderCreates,1);assert.equal(props.get('PDL_ROOT'),rootId);
+ assert(setupLogs.some(x=>x.startsWith('PDL2|')));
+ assert.equal(server.doGet().version,2);
+ console.log('PASS setup: missing deployment, inaccessible deployment, existing root retained, auto-created folder, one-line pairing, key rotation.');
  console.log('PASS server: invalid token, revoked token, root isolation, traversal, missing files, idempotent path, shortcuts and duplicate conflicts.');
 }
 testClient().then(testServer).catch(e=>{console.error(e);process.exitCode=1});
