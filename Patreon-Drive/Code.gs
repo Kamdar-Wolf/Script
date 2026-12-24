@@ -1,22 +1,72 @@
-// Kamdar-Wolf / Patreon Downloader – private Drive bridge v1.
-// Edit only this value, run setupPatreonDrive in the Apps Script editor.
-// Use a dedicated archive folder, not the root of your entire Drive.
-const PDL_FOLDER_ID = 'VLOZTE_ID_SLOZKY';
+// Kamdar-Wolf / Patreon Downloader – private Drive bridge v2.
+// For a new installation no code edit is necessary. A folder in My Drive is created automatically.
+// Optional: enter an existing folder ID or its Google Drive URL, or change the default name.
+const PDL_FOLDER_ID = '';
+const PDL_DEFAULT_FOLDER = 'Patreon-archiv';
 const PDL_FOLDER_MIME = 'application/vnd.google-apps.folder';
 const PDL_FIELDS = 'id,name,mimeType,size,sha256Checksum,trashed,capabilities(canAddChildren,canEdit)';
 const PDL_BASE = 'https://www.googleapis.com/drive/v3/files';
 
+function pdlFolderId_(value) {
+  const raw = String(value || '').trim();
+  if (!raw || raw === 'VLOZTE_ID_SLOZKY') return '';
+  const link = raw.match(/^https:\/\/drive\.google\.com\/drive\/(?:u\/\d+\/)?folders\/([\w-]{10,})(?:[/?#].*)?$/);
+  const id = link ? link[1] : raw;
+  if (!/^[\w-]{10,}$/.test(id)) throw new Error('Neplatné ID nebo odkaz na složku Google Disku.');
+  return id;
+}
+function pdlSetupEndpoint_() {
+  const url = ScriptApp.getService().getUrl();
+  if (!url || !/^https:\/\/script\.google\.com\/(?:macros(?:\/u\/\d+)?|a\/macros\/[^/]+)\/s\/[\w-]+\/exec$/.test(url)) {
+    throw new Error('Nejdřív projekt nasaď jako webovou aplikaci (Spustit jako: Já; Přístup: Kdokoli). Poté spusť setupPatreonDrive znovu.');
+  }
+  // The actual public endpoint must respond without any Google login or secret.
+  // This detects the most common bad deployment before handing out a pairing code.
+  let response, info;
+  try {
+    response = UrlFetchApp.fetch(url, {method:'get',muteHttpExceptions:true,followRedirects:true});
+    info = JSON.parse(response.getContentText());
+  } catch (_) {
+    throw new Error('Nasazená aplikace nevrací veřejné rozhraní. V nasazení zvol Spustit jako: Já, Přístup: Kdokoli, a vytvoř novou verzi.');
+  }
+  if (response.getResponseCode() !== 200 || info.service !== 'Patreon Drive Bridge' || info.version !== 2) {
+    throw new Error('Nasazená je stará verze nebo nemá veřejný přístup. Nasadit → Spravovat nasazení → Upravit → Nová verze; přístup Kdokoli.');
+  }
+  return url;
+}
+function pdlSetupFolder_(properties) {
+  const explicit = pdlFolderId_(PDL_FOLDER_ID);
+  if (explicit) return explicit;
+  // Respect an existing installation; do not silently change its archive root.
+  const existing = properties.getProperty('PDL_ROOT');
+  if (existing) return existing;
+  const root = DriveApp.getRootFolder();
+  const matches = root.getFoldersByName(PDL_DEFAULT_FOLDER);
+  if (matches.hasNext()) {
+    const folder = matches.next();
+    if (matches.hasNext()) throw new Error('V kořeni Disku je více složek Patreon-archiv. Vyber jednu pomocí PDL_FOLDER_ID.');
+    return folder.getId();
+  }
+  return root.createFolder(PDL_DEFAULT_FOLDER).getId();
+}
 function setupPatreonDrive() {
-  const id = PDL_FOLDER_ID.trim();
-  if (!/^[\w-]{10,}$/.test(id) || id === 'VLOZTE_ID_SLOZKY') throw new Error('Doplňte ID cílové složky.');
-  const folder = pdlGet_(id);
+  // Check deployment and service before creating folders or rotating a key.
+  const endpoint = pdlSetupEndpoint_();
+  if (typeof Drive === 'undefined') throw new Error('V editoru u Služby klikni +, vyber Drive API (v3) a přidej ji. Manifest se nemusí upravovat.');
+  const props = PropertiesService.getScriptProperties();
+  try { pdlGet_('root'); } catch (e) { throw new Error('Drive API není dostupné. ' + (e.pdlCode ? e.message : 'Zkontroluj službu Drive API a autorizaci.')); }
+  const id = pdlSetupFolder_(props);
+  let folder;
+  try { folder = pdlGet_(id); }
+  catch (e) { throw new Error('Google Drive API není dostupné nebo složka není přístupná. ' + (e.pdlCode ? e.message : 'Zkontroluj službu Drive API a autorizaci.')); }
   if (folder.mimeType !== PDL_FOLDER_MIME || folder.trashed || !folder.capabilities?.canAddChildren) {
-    throw new Error('Vyberte zapisovatelnou složku na Disku.');
+    throw new Error('Vyber zapisovatelnou složku na Disku.');
   }
   const code = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
-  PropertiesService.getScriptProperties().setProperties({PDL_ROOT: id, PDL_SECRET_HASH: pdlHash_(code)});
+  props.setProperties({PDL_ROOT: id, PDL_SECRET_HASH: pdlHash_(code)});
   console.log('Autorizovaná složka: ' + folder.name);
-  console.log('Párovací kód (nesdílejte): ' + code);
+  console.log('Zkopíruj celý následující řádek od PDL2| až do konce. Je soukromý:');
+  console.log('PDL2|' + endpoint + '|' + code);
 }
 
 function revokePatreonDrive() {
@@ -41,7 +91,7 @@ function pdlErr_(code, message) {
   const error = new Error(message); error.pdlCode = code; return error;
 }
 function doGet() {
-  return pdlJson_({ok:false, error:'Použijte párování v Patreon Downloaderu.'});
+  return pdlJson_({service:'Patreon Drive Bridge',version:2,configured:!!PropertiesService.getScriptProperties().getProperty('PDL_SECRET_HASH'),message:'Služba je dostupná. Párování proveď v Patreon Downloaderu.'});
 }
 function doPost(e) {
   let lock;
@@ -52,13 +102,14 @@ function doPost(e) {
     try { req = JSON.parse(body); } catch (_) { throw pdlErr_('BAD_REQUEST','Neplatný JSON.'); }
     const props = PropertiesService.getScriptProperties();
     const id = props.getProperty('PDL_ROOT'), secret = props.getProperty('PDL_SECRET_HASH');
-    if (!id || !secret || !req || typeof req.token !== 'string' || !/^[a-f0-9]{64}$/i.test(req.token) || !pdlEqual_(pdlHash_(req.token),secret)) {
+    if (!id) throw pdlErr_('NOT_SETUP','Spusť setupPatreonDrive v editoru Apps Script.');
+    if (!secret || !req || typeof req.token !== 'string' || !/^[a-f0-9]{64}$/i.test(req.token) || !pdlEqual_(pdlHash_(req.token),secret)) {
       throw pdlErr_('AUTH','Párovací kód je neplatný nebo byl zrušen.');
     }
     if (req.action === 'ping') {
       const root = pdlGet_(id);
       if (root.trashed || root.mimeType !== PDL_FOLDER_MIME || !root.capabilities?.canAddChildren) throw pdlErr_('FOLDER','Složka není zapisovatelná.');
-      return pdlJson_({ok:true,version:1,rootId:id,rootName:root.name});
+      return pdlJson_({ok:true,version:1,bridgeVersion:2,rootId:id,rootName:root.name});
     }
     if (req.rootId !== id) throw pdlErr_('FOLDER','Cílová složka se změnila. Proveďte nové párování.');
     if (!['stat','begin'].includes(req.action)) throw pdlErr_('BAD_REQUEST','Nepodporovaná akce.');
@@ -97,7 +148,18 @@ function pdlFetch_(url, method, data, extra) {
   const options = {method,headers:Object.assign({Authorization:'Bearer '+ScriptApp.getOAuthToken()},extra || {}),muteHttpExceptions:true,followRedirects:false};
   if (data !== undefined) { options.contentType='application/json; charset=utf-8'; options.payload=JSON.stringify(data); }
   const res = UrlFetchApp.fetch(url,options), status = res.getResponseCode();
-  if (status < 200 || status >= 300) throw pdlErr_('API','Google Drive API: HTTP '+status+'. Ověřte oprávnění, kvóty a dostupnost služby.');
+  if (status < 200 || status >= 300) {
+    let reason = '';
+    try {
+      const error = JSON.parse(res.getContentText()).error;
+      reason = error?.errors?.[0]?.reason || error?.details?.find(d => d.reason)?.reason || '';
+    } catch (_) {}
+    if (['accessNotConfigured','SERVICE_DISABLED'].includes(reason)) throw pdlErr_('API_DISABLED','Drive API není povoleno. V Apps Script přidej službu Drive API v3.');
+    if (status === 401 || ['insufficientPermissions','ACCESS_TOKEN_SCOPE_INSUFFICIENT'].includes(reason)) throw pdlErr_('API_AUTH','Projekt nemá oprávnění Google Disku. Spusť setupPatreonDrive a autorizuj projekt.');
+    if (status === 404) throw pdlErr_('API_NOTFOUND','Složka nebo soubor není dostupný.');
+    if (status === 429 || ['rateLimitExceeded','userRateLimitExceeded','dailyLimitExceeded','storageQuotaExceeded'].includes(reason)) throw pdlErr_('API_QUOTA','Limit nebo kvóta Google Disku.');
+    throw pdlErr_('API','Google Drive API: HTTP '+status+'. Ověř oprávnění, kvóty a dostupnost služby.');
+  }
   return res;
 }
 function pdlApi_(url, method, data) {
