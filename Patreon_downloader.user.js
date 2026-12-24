@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Patreon Downloader & Offline Gallery
 // @namespace    https://patreon.com/
-// @version      2.3.0
+// @version      2.3.1
 // @description  Stahuje posty, plná rozlišení obrázků, přílohy a vytváří offline HTML galerii s moderním lightboxem ve stylu Patreonu.
 // @author       Kamdar
 // @match        https://www.patreon.com/*
@@ -75,14 +75,21 @@
     // Google Drive: separate destination and credentials, never included in the exported backup.
     const DRIVE_PAIR_KEY='patreon_drive_pair_v1';
     const DRIVE_CHUNK=8*1024*1024;
-    let drivePair=GM_getValue(DRIVE_PAIR_KEY,null), drivePairBusy=false, destinationLock=false;
+    let drivePair=GM_getValue(DRIVE_PAIR_KEY,null), drivePairBusy=false, destinationLock=false, driveConnectionStatus='';
     function driveEnabled(){return settings.storageTarget==='drive';}
     function validDriveId(id){return typeof id==='string'&&/^[\w-]{10,}$/.test(id);}
     function validDriveEndpoint(raw){
         try{
-            const u=new URL(raw);
-            return u.origin==='https://script.google.com'&&/^\/macros\/s\/[\w-]+\/exec$/.test(u.pathname)&&!u.username&&!u.password&&!u.search&&!u.hash?u.href:null;
+            const u=new URL(String(raw||'').trim());
+            return u.origin==='https://script.google.com'&&/^\/(?:macros(?:\/u\/\d+)?|a\/macros\/[a-z0-9.-]+)\/s\/[\w-]+\/exec$/i.test(u.pathname)&&!u.username&&!u.password&&!u.search&&!u.hash?u.href:null;
         }catch{return null;}
+    }
+    function parseDrivePairCode(value){
+        // Accept an entire copied execution-log line, but never a URL from another domain.
+        const match=String(value||'').match(/(?:^|\s)PDL2\|(https:\/\/[^\s|]+)\|([a-f0-9]{64})(?![a-f0-9])/i);
+        if(!match)return null;
+        const endpoint=validDriveEndpoint(match[1]);
+        return endpoint?{endpoint,token:match[2]}:null;
     }
     function validDrivePair(p){return !!(p&&validDriveEndpoint(p.endpoint)&&/^[a-f0-9]{64}$/i.test(p.token||'')&&validDriveId(p.rootId));}
     if(!validDrivePair(drivePair))drivePair=null;
@@ -105,15 +112,37 @@
             }catch{finish(false,'Google Disk: požadavek se nepodařilo odeslat');}
         });
     }
+    function driveResponseError(r){
+        const status=Number(r?.status)||0, body=String(r?.responseText||r?.response||'');
+        let login=false;
+        try{login=new URL(r.finalUrl).hostname==='accounts.google.com';}catch{}
+        if(login||status===401||status===403||/ServiceLogin|accounts\.google\.com|Sign in with Google/i.test(body.slice(0,20000)))return 'Google požaduje přihlášení k webové aplikaci. V nasazení musí být Spustit jako: Já a Přístup: Kdokoli (nikoli jen uživatelé s účtem Google).';
+        if(status===404)return 'Adresa /exec neexistuje. V Apps Script zkontroluj aktivní nasazení a spusť setupPatreonDrive znovu.';
+        if(status===429)return 'Google omezil počet požadavků. Zkus to později.';
+        if(status>=500)return 'Google Apps Script má chybu (HTTP '+status+'). Otevři v projektu Spuštění a zkontroluj poslední chybu.';
+        if(status===0)return 'Správce userscriptů neprovedl požadavek. Povol script.google.com a script.googleusercontent.com.';
+        if(status<200||status>=300)return 'Apps Script HTTP '+status+'. Ověř nové nasazení a přístup.';
+        return 'Nasazení nevrátilo JSON. Pravděpodobně je zveřejněna jiná/stará verze nebo Google zobrazuje stránku s chybou. Spusť nový setupPatreonDrive.';
+    }
     async function driveCall(action,details={},pair=drivePair){
         if(!pair||!validDriveEndpoint(pair.endpoint)||!/^[a-f0-9]{64}$/i.test(pair.token||''))throw new Error('Nejdřív spáruj Google Disk.');
-        const r=await driveRequest({method:'POST',url:pair.endpoint,headers:{'Content-Type':'application/json; charset=utf-8'},data:JSON.stringify({...details,action,token:pair.token,rootId:pair.rootId||''})});
-        if(r.status<200||r.status>=300)throw new Error('Google Disk: Apps Script HTTP '+r.status);
+        let r;
+        try{
+            r=await driveRequest({method:'POST',url:pair.endpoint,headers:{'Content-Type':'text/plain; charset=utf-8'},data:JSON.stringify({...details,action,token:pair.token,rootId:pair.rootId||''})});
+        }catch(e){throw new Error('Google Disk: '+e.message.replace(/^Google Disk: /,'')+'. Zkontroluj povolení script.google.com a script.googleusercontent.com ve správci userscriptů.');}
+        if([301,302,303].includes(r.status)){
+            // ContentService may redirect to a one-time Google-hosted response URL.
+            // Send a new GET only to that exact Google origin, without the pairing token.
+            const raw=(r.responseHeaders||'').match(/^location:\s*(\S+)\s*$/im)?.[1];
+            let redirect;try{const u=new URL(raw);if(u.origin==='https://script.googleusercontent.com'&&!u.username&&!u.password)redirect=u.href;}catch{}
+            if(redirect)r=await driveRequest({method:'GET',url:redirect});
+        }
+        if(r.status<200||r.status>=300)throw new Error(driveResponseError(r));
         let data;
-        try{data=JSON.parse(r.responseText||r.response);}catch{throw new Error('Google Disk: Apps Script nevrátil JSON. Ověř adresu /exec a nastavení přístupu.');}
+        try{data=JSON.parse(r.responseText||r.response);}catch{throw new Error(driveResponseError(r));}
         if(!data?.ok){
-            const messages={AUTH:'Neplatný nebo zrušený párovací kód.',FOLDER:'Složka není dostupná nebo se změnila. Proveď nové párování.',DUPLICATE:'Duplicitní název na Disku; vyřeš konflikt ručně.',TYPE:'Konflikt názvu se složkou nebo dokumentem Google.',BUSY:'Disk je právě zaneprázdněný.',PATH:'Neplatná cesta.',SIZE:'Neplatná velikost.',BAD_REQUEST:'Neplatný požadavek.',API:'Chyba Google Drive API / kvóta / oprávnění.',SERVER:'Chyba Apps Scriptu.'};
-            throw new Error('Google Disk: '+(messages[data?.code]||'Párování nebo požadavek selhal.'));
+            const messages={NOT_SETUP:'Aplikace ještě není inicializovaná. Spusť setupPatreonDrive v editoru.',AUTH:'Neplatný nebo zrušený párovací kód. Spusť setupPatreonDrive a zkopíruj nejnovější celý řádek PDL2.',FOLDER:'Složka není dostupná nebo se změnila. Proveď nové párování.',DUPLICATE:'Duplicitní název na Disku; vyřeš konflikt ručně.',TYPE:'Konflikt názvu se složkou nebo dokumentem Google.',BUSY:'Disk je právě zaneprázdněný.',PATH:'Neplatná cesta.',SIZE:'Neplatná velikost.',BAD_REQUEST:'Neplatný požadavek.',API_DISABLED:'Drive API není povoleno. V Apps Script u Služby klikni + a přidej Drive API v3.',API_AUTH:'Chybí oprávnění k Disku. Spusť setupPatreonDrive, autorizuj Google účet a nasad novou verzi.',API_NOTFOUND:'Cílová složka nebo soubor není dostupný.',API_QUOTA:'Vyčerpána kvóta nebo limit Google Disku.',API:'Chyba Google Drive API / kvóta / oprávnění. Spusť setupPatreonDrive a zkontroluj protokol.',SERVER:'Chyba Apps Scriptu. Ověř poslední spuštění v editoru.'};
+            throw new Error('Google Disk: '+(messages[data?.code]||'Párování nebo požadavek selhal. Zkontroluj, zda je nasazena správná verze.'));
         }
         return data;
     }
@@ -123,23 +152,52 @@
         const pair=drivePair,info=await driveCall('ping',{},pair);
         if(info.version!==1||info.rootId!==pair.rootId||drivePair!==pair||!driveEnabled())throw new Error('Cíl Google Disku se změnil nebo je nekompatibilní. Znovu spáruj.');
     }
+    function setDriveConnectionStatus(message,type='info'){
+        driveConnectionStatus=message;
+        const el=document.getElementById('pdl-drive-status');
+        if(el){el.textContent=message;el.style.color=type==='error'?'#fca5a5':type==='success'?'#86efac':'#9ca3af';}
+        addLog(message,type);
+    }
     async function pairGoogleDrive(){
         if(STATE.isRunning||galleryBusy||drivePairBusy||destinationLock)return;
-        const endpoint=validDriveEndpoint(prompt('Vlož URL své nasazené webové aplikace Google Apps Script (končí /exec):',drivePair?.endpoint||'')||'');
-        if(!endpoint){addLog('Párování zrušeno nebo neplatná /exec adresa.','warn');return;}
-        const token=(prompt('Vlož soukromý párovací kód z protokolu setupPatreonDrive:')||'').trim();
-        if(!/^[a-f0-9]{64}$/i.test(token)){addLog('Párování zrušeno nebo neplatný formát kódu.','warn');return;}
+        const input=prompt('Vlož celý párovací řádek PDL2|... z protokolu setupPatreonDrive.\nStarší instalace: můžeš vložit adresu /exec a potom bude vyžádán starý klíč.');
+        if(input===null)return;
+        let candidate=parseDrivePairCode(input);
+        if(!candidate){
+            const endpoint=validDriveEndpoint(input);
+            if(endpoint){
+                const token=(prompt('Vlož původní 64znakový párovací kód:')||'').trim();
+                if(/^[a-f0-9]{64}$/i.test(token))candidate={endpoint,token};
+            }else if(drivePair&&/^[a-f0-9]{64}$/i.test(input.trim()))candidate={endpoint:drivePair.endpoint,token:input.trim()};
+        }
+        if(!candidate){setDriveConnectionStatus('Neplatný párovací kód. Zkopíruj celý řádek začínající PDL2|, ne jen URL nebo část kódu.','error');return;}
         drivePairBusy=true;
         const btn=document.getElementById('pdl-btn-start');if(btn)btn.disabled=true;
         try{
-            const info=await driveCall('ping',{},{endpoint,token});
+            setDriveConnectionStatus('Ověřuji spojení s Google Diskem…');
+            const info=await driveCall('ping',{},candidate);
             if(info.version!==1||!validDriveId(info.rootId))throw new Error('Google Disk: nekompatibilní odpověď.');
-            const pair={endpoint,token,rootId:info.rootId,rootName:String(info.rootName||'Google Disk').slice(0,200)};
+            const pair={endpoint:candidate.endpoint,token:candidate.token,rootId:info.rootId,rootName:String(info.rootName||'Google Disk').slice(0,200)};
             GM_setValue(DRIVE_PAIR_KEY,pair);drivePair=pair;
             settings.storageTarget='drive';saveSettings();
             document.getElementById('pdl-storageTarget').value='drive';
-            displayRoot();addLog('Google Disk spárován: '+pair.rootName,'success');
-        }catch(e){addLog('Párování: '+e.message,'error');}
+            displayRoot();setDriveConnectionStatus('Google Disk spárován: '+pair.rootName,'success');
+        }catch(e){setDriveConnectionStatus('Párování selhalo: '+e.message,'error');}
+        finally{drivePairBusy=false;if(btn&&!STATE.isRunning)btn.disabled=false;}
+    }
+    async function testGoogleDrive(){
+        if(STATE.isRunning||galleryBusy||drivePairBusy||destinationLock)return;
+        if(!validDrivePair(drivePair)){setDriveConnectionStatus('Nejdřív vlož párovací kód.','warn');return;}
+        drivePairBusy=true;
+        const btn=document.getElementById('pdl-btn-start');if(btn)btn.disabled=true;
+        try{
+            setDriveConnectionStatus('Testuji připojení…');
+            await assertDriveReady();
+            // An authenticated stat of a non-existing file verifies actual access without writing anything.
+            const data=await driveCall('stat',{path:'pdl-test-'+Date.now()+'.txt'});
+            if(!Object.hasOwn(data,'file'))throw new Error('Server nevrátil kontrolní výsledek.');
+            setDriveConnectionStatus('Připojení je v pořádku. Cílová složka: '+drivePair.rootName,'success');
+        }catch(e){setDriveConnectionStatus('Test selhal: '+e.message,'error');}
         finally{drivePairBusy=false;if(btn&&!STATE.isRunning)btn.disabled=false;}
     }
     async function checkDrive(path,expected={}){
@@ -264,8 +322,8 @@
         const el = document.getElementById('pdl-root-info');
         const cloud=driveEnabled();
         for(const id of ['pdl-pick-root','pdl-clear-root']){const b=document.getElementById(id);if(b)b.hidden=cloud;}
-        for(const id of ['pdl-drive-pair','pdl-drive-unpair','pdl-drive-open','pdl-drive-catalog','pdl-drive-help']){const b=document.getElementById(id);if(b)b.hidden=!cloud||(['pdl-drive-open','pdl-drive-catalog'].includes(id)&&!drivePair);}
-        if(cloud){if(el)el.textContent=drivePair?'Google Disk: '+drivePair.rootName+' (uvnitř autorizované složky)':'Google Disk není spárovaný.';return;}
+        for(const id of ['pdl-drive-pair','pdl-drive-test','pdl-drive-status','pdl-drive-unpair','pdl-drive-open','pdl-drive-catalog','pdl-drive-help']){const b=document.getElementById(id);if(b)b.hidden=!cloud||(['pdl-drive-open','pdl-drive-catalog'].includes(id)&&!drivePair);}
+        if(cloud){const status=document.getElementById('pdl-drive-status');if(status)status.textContent=driveConnectionStatus||(drivePair?'Uložené párování – můžeš ověřit spojení.':'Vlož jeden kód z jednorázového nastavení.');if(el)el.textContent=drivePair?'Google Disk: '+drivePair.rootName+' (uvnitř autorizované složky)':'Google Disk není spárovaný.';return;}
         if (el) el.textContent = rootHandle ? 'Vybraný kořen: ' + rootHandle.name + ' (cesty uvnitř)' : rootNeedsPermission ? 'Kořen uložen, ale vyžaduje nové povolení. Vyber jej znovu.' : 'Downloads (bez kontroly disku)';
     }
     async function pickArchiveRoot() {
@@ -937,7 +995,9 @@
                 <div class="pdl-input-group">
                     <label>Cíl archivace</label>
                     <select class="pdl-input" id="pdl-storageTarget"><option value="local">Lokální disk / Downloads</option><option value="drive">Google Disk (online)</option></select>
-                    <button class="pdl-btn pdl-btn-secondary" id="pdl-drive-pair" hidden>Spárovat Google Disk</button>
+                    <button class="pdl-btn pdl-btn-secondary" id="pdl-drive-pair" hidden>Spárovat Google Disk (1 kód)</button>
+                    <button class="pdl-btn pdl-btn-secondary" id="pdl-drive-test" hidden>Ověřit připojení</button>
+                    <span id="pdl-drive-status" hidden style="font-size:12px;line-height:1.4;color:#9ca3af;overflow-wrap:anywhere" role="status"></span>
                     <button class="pdl-btn pdl-btn-secondary" id="pdl-drive-unpair" hidden>Zrušit párování</button>
                     <button class="pdl-btn pdl-btn-secondary" id="pdl-drive-open" hidden>Otevřít složku na Disku</button>
                     <button class="pdl-btn pdl-btn-secondary" id="pdl-drive-catalog" hidden>Online katalog příspěvků</button>
@@ -1011,7 +1071,7 @@
                     <button class="pdl-btn pdl-btn-secondary" id="pdl-log-copy">Kopírovat log</button>
                 </div>
                 <div class="pdl-logs" id="pdl-logs">
-                    <div class="pdl-log-line pdl-log-info">[Systém] Skript připraven (v2.3.0). Klikněte na Spustit.</div>
+                    <div class="pdl-log-line pdl-log-info">[Systém] Skript připraven (v2.3.1). Klikněte na Spustit.</div>
                 </div>
             </div>
         `;
@@ -1070,9 +1130,10 @@
             el.addEventListener('change',()=>{if(key==='storageTarget'&&(STATE.isRunning||galleryBusy||drivePairBusy||destinationLock)){el.value=settings[key];return;}settings[key]=el.type==='checkbox'?el.checked:key==='retries'?Math.min(4,Math.max(0,Number(el.value)||0)):key==='galleryEvery'?Math.min(100,Math.max(1,Number(el.value)||25)):el.value;saveSettings();if(key==='compactList')configureCompact();if(key==='storageTarget')displayRoot();});
         }
         document.getElementById('pdl-drive-pair').onclick=pairGoogleDrive;
+        document.getElementById('pdl-drive-test').onclick=testGoogleDrive;
         document.getElementById('pdl-drive-unpair').onclick=()=>{
             if(STATE.isRunning||galleryBusy||drivePairBusy||destinationLock||!confirm('Zrušit uložené párování? Soubory na Disku zůstanou.'))return;
-            GM_setValue(DRIVE_PAIR_KEY,null);drivePair=null;displayRoot();addLog('Párování Google Disku odebráno z prohlížeče.','info');
+            GM_setValue(DRIVE_PAIR_KEY,null);drivePair=null;driveConnectionStatus='';displayRoot();addLog('Párování Google Disku odebráno z prohlížeče.','info');
         };
         document.getElementById('pdl-drive-open').onclick=()=>{if(validDrivePair(drivePair))window.open('https://drive.google.com/drive/folders/'+drivePair.rootId,'_blank','noopener,noreferrer');};
         document.getElementById('pdl-drive-catalog').onclick=openDriveCatalog;
@@ -1128,7 +1189,7 @@
         }
     }
 
-    const sessionLog=['[Systém] Skript připraven (v2.3.0).'];
+    const sessionLog=['[Systém] Skript připraven (v2.3.1).'];
     function addLog(msg,type='info'){
         const text='['+new Date().toLocaleTimeString()+'] '+String(msg);
         sessionLog.push(text);
