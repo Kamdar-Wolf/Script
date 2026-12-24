@@ -1,20 +1,62 @@
-# Patreon Downloader – přímý zápis na Google Disk (2.3.0+)
+# Patreon Downloader – přímý zápis na Google Disk (2.3.1+)
 
 Volitelný režim bez ukládání souborů do Windows/Downloads. Původní lokální režim zůstává výchozí. Přenos probíhá z přihlášeného prohlížeče na Google Disk; není to serverové stahování na pozadí a karta Patreonu musí zůstat otevřená.
 
-## Jednorázové nastavení
+## Nové, zjednodušené připojení
 
-1. Na [Google Disku](https://drive.google.com/) se přihlas ke svému účtu a vytvoř **samostatnou** složku pro archiv (např. `Patreon-archiv`). Otevři ji. Z adresy `https://drive.google.com/drive/folders/ABC...` zkopíruj ID za `folders/` (bez dalších parametrů).
-2. Otevři [Google Apps Script](https://script.google.com/) a vytvoř nový samostatný projekt, například **Patreon Drive Bridge**.
-3. Do souboru `Code.gs` v projektu vlož celý obsah [Code.gs](Code.gs). Na začátku změň `VLOZTE_ID_SLOZKY` na ID ze 1. kroku.
-4. Vlevo otevři **Nastavení projektu** (ozubené kolečko) a zaškrtni zobrazení manifestu `appsscript.json` v editoru. Do tohoto souboru vlož celý obsah [appsscript.json](appsscript.json), projekt ulož. Manifest zapíná Drive API v3 a příslušná oprávnění. V projektu s vlastním Google Cloud projektem případně povol Drive API také v konzoli Google Cloud.
-5. V editoru vyber funkci `setupPatreonDrive` a stiskni **Spustit**. Vyber správný Google účet a povol přístup ke Google Disku. V protokolu spuštění se zobrazí jméno vybrané složky a 64znakový **párovací kód**. Zkopíruj jej a nikomu ho neposílej. Pokud Google zablokuje autorizaci, ověř zásady svého účtu a správnost projektu; neobcházej blokaci.
-6. Vpravo nahoře vyber **Nasadit → Nové nasazení → Webová aplikace** (Deploy → New deployment → Web app). Nastav **Spustit jako: Já** (Execute as: Me) a **Kdo má přístup: Kdokoli** (Who has access: Anyone, musí umožňovat požadavek bez přihlášení prohlížeče k Apps Scriptu). Zkopíruj adresu nasazení končící `/exec`. Volba Kdokoli se týká jen dostupnosti rozhraní; server bez správného párovacího kódu odmítá všechny operace s Diskem. Složka ani soubory se tím nesdílejí. Pokud organizace tuto možnost zakazuje, cloudový režim nebude fungovat.
-7. Nainstaluj nebo aktualizuj [Patreon_downloader.user.js](../Patreon_downloader.user.js) v Tampermonkey/Violentmonkey. Otevři stránku Patreonu, rozbal panel a vyber **Cíl archivace → Google Disk (online)**.
-8. Klikni na **Spárovat Google Disk**, vlož adresu `/exec` a poté párovací kód. Skript ověří oprávnění a zobrazí název složky. Pro úspěšné párování musí mít správce userscriptů povolený přístup k `script.google.com`, `script.googleusercontent.com` a Google API. 
-9. V poli **Umístění uvnitř cílové složky** ponech např. `Patreon/Rukis` nebo zadej vlastní relativní podsložku. Klikni na **Spustit**.
+Nemusíš ručně vytvářet složku, hledat její ID, upravovat manifest ani kopírovat dvě různá hesla/adresy. V nové instalaci se vytvoří složka **Patreon-archiv** v kořeni tvého Disku; existující instalace si ponechá svou dříve zvolenou složku.
 
-Změnu kódu na straně Apps Scriptu nasadíš přes **Nasadit → Spravovat nasazení → Upravit → Nová verze**. Projekt nevkládej do veřejného repozitáře s vlastními údaji. Na GitHubu je pouze obecná šablona.
+### 1. Vlož jediný soubor
+
+- Otevři [Google Apps Script](https://script.google.com/), přihlas se ke správnému Google účtu a vytvoř nový projekt.
+- Do editoru `Code.gs` vlož celý obsah [nového Code.gs](https://raw.githubusercontent.com/Kamdar-Wolf/Script/main/Patreon-Drive/Code.gs). **Není potřeba nic přepisovat.**
+- U položky **Služby (Services)** klikni na **+**, vyber **Drive API**, verzi **v3**, a přidej ji. Projekt ulož. Není potřeba zobrazovat ani ručně měnit manifest. Pokud používáš vlastní standardní Cloud projekt, v něm může být nutné povolit Drive API i v Google Cloud Console.
+
+### 2. Nasaď jako webovou aplikaci
+
+Vyber **Nasadit → Nové nasazení → Webová aplikace** (Deploy → New deployment → Web app).
+
+- **Spustit jako:** Já (Me).
+- **Kdo má přístup:** Kdokoli (Anyone – nikoli pouze Kdokoli s Google účtem).
+- Klikni na Nasadit, zvol Google účet a autorizuj projekt na Disku.
+
+Přístup Kdokoli zpřístupňuje pouze rozhraní webové aplikace. Bez soukromého párovacího klíče nelze číst ani zapisovat data; složka ani soubory se tím nesdílejí. Pokud správce Google Workspace anonymní přístup zakázal, toto nasazení nelze použít.
+
+### 3. Získej jediný párovací kód
+
+- V editoru vyber funkci **setupPatreonDrive** a stiskni **Spustit**.
+- Případně potvrď vlastní autorizaci účtu. Funkce nejprve ověří, že nasazení vrací správné rozhraní bez přihlašovací stránky a že je Drive API dostupné. Pokud něco chybí, zobrazí konkrétní chybu ještě před vytvořením párovacího kódu.
+- Ve spodní části **Protokol spuštění (Execution log)** zkopíruj celý řádek začínající `PDL2|`. Obsahuje adresu i klíč. Neposílej ho nikomu a nezveřejňuj ho.
+
+### 4. Spáruj Patreon Downloader
+
+- [Aktualizuj userscript](https://raw.githubusercontent.com/Kamdar-Wolf/Script/main/Patreon_downloader.user.js) na verzi 2.3.1 nebo novější.
+- V panelu Patreonu vyber **Cíl archivace → Google Disk (online)**.
+- Klikni na **Spárovat Google Disk (1 kód)** a vlož jediný celý řádek PDL2.
+- Použij **Ověřit připojení**. Ve stavu se zobrazí výsledek; test prověří oprávnění a čtení metadat bez zápisu souboru.
+- Klikni na **Spustit**. Automatická složka `Patreon-archiv` bude obsahovat standardní podsložky, například `Patreon/Rukis`. V poli umístění můžeš zvolit vlastní relativní podsložku.
+
+## Pokud jsi již zkoušel starou verzi 2.3.0
+
+Nemusíš vytvářet další projekt. Nahraď jeho `Code.gs` novým kódem; pokud jsi již přidal Drive API nebo manifest, nic dalšího s nimi nedělej. Ulož, potom **Nasadit → Spravovat nasazení → Upravit → Nová verze → Nasadit**. Spusť `setupPatreonDrive`. Původní autorizovaná složka se zachová, vydá se nový kód a starý přestane platit. V aktuálním userscriptu jej vlož jedním krokem. Pokud staré připojení již funguje, není nutné je měnit; stále se akceptuje původní adresa /exec a samostatný klíč.
+
+## Volba jiné cílové složky (nepovinné)
+
+Pro použití existující složky vlož v `Code.gs` odkaz z její adresní řádky Google Disku mezi uvozovky na řádku `const PDL_FOLDER_ID = '';`. Stačí kompletní odkaz, není potřeba vyjímat ID. Ulož a nasaď novou verzi, spusť setup a použij nový kód. Výchozí složku lze také změnit přes `PDL_DEFAULT_FOLDER` před první inicializací. Soubory ve staré složce se nemažou.
+
+## Co dělat, když připojení nefunguje
+
+| Hláška | Řešení |
+|---|---|
+| Aplikace nevrací veřejné rozhraní / Google požaduje přihlášení | Zkontroluj nastavení nasazení: Spustit jako Já, přístup Kdokoli. Nasadit novou verzi. |
+| Nasazená je stará verze | Ulož Code.gs, aktualizuj nasazení na Novou verzi. Nestačí pouze uložit editor. |
+| Drive API není povoleno | U Služby klikni +, přidej Drive API v3. Znovu spusť setup. |
+| Projekt nemá oprávnění k Disku | Spusť setup a potvrď oprávnění svého Google účtu. Pokud je Google zablokoval, ověř zásady účtu. |
+| Kód je neplatný nebo zrušený | Zkopíruj nejnovější celý řádek PDL2, nikoli jen 64znakový klíč. Každé nové spuštění setup starý klíč zneplatní. |
+| Síťová chyba | Zkontroluj, zda má správce userscriptů povolený přístup k script.google.com a script.googleusercontent.com. |
+| Nelze otevřít složku | Ověř, že patří správnému Google účtu a je zapisovatelná. |
+
+Pokud nepomůže, pošli pouze text chybové hlášky z panelu. **Nikdy neposílej párovací řádek.**
 
 ## Co funguje
 
@@ -37,6 +79,6 @@ Přenos podléhá kvótám Google Drive a Apps Script, velikosti volného místa
 
 ## Testy
 
-V kořeni repozitáře: `node Patreon-Drive/test-drive.cjs`. Test simuluje nahrávání po částech, obnovení po ztracené odpovědi, ověření velikosti a SHA-256, oddělení historie, zákaz lokálního fallbacku a ověřování přístupů na serveru.
+V kořeni repozitáře: `node Patreon-Drive/test-drive.cjs`. Test simuluje nahrávání po částech, obnovení po ztracené odpovědi, ověření velikosti a SHA-256, oddělení historie, zákaz lokálního fallbacku, ověřování přístupů na serveru, jednostupňové párování, přesměrování bez klíče, chybné nasazení a automatické vytvoření složky.
 
 Dokumentace: [Google Apps Script – webové aplikace](https://developers.google.com/apps-script/guides/web), [Drive API – obnovitelné přenosy](https://developers.google.com/workspace/drive/api/guides/manage-uploads).
