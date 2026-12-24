@@ -2,61 +2,125 @@
 
 Volitelný režim bez ukládání souborů do Windows/Downloads. Původní lokální režim zůstává výchozí. Přenos probíhá z přihlášeného prohlížeče na Google Disk; není to serverové stahování na pozadí a karta Patreonu musí zůstat otevřená.
 
-## Nové, zjednodušené připojení
+## Instalace krok za krokem (Windows / prohlížeč)
 
-Nemusíš ručně vytvářet složku, hledat její ID, upravovat manifest ani kopírovat dvě různá hesla/adresy. V nové instalaci se vytvoří složka **Patreon-archiv** v kořeni tvého Disku; existující instalace si ponechá svou dříve zvolenou složku.
+Pokud už máš projekt Patreon v Apps Scriptu, nevytvářej nový. Otevři jej na [script.google.com](https://script.google.com/) a pokračuj krokem 2.
 
-### 1. Vlož jediný soubor
+### 1. Vytvoř projekt
 
-- Otevři [Google Apps Script](https://script.google.com/), přihlas se ke správnému Google účtu a vytvoř nový projekt.
-- Do editoru `Code.gs` vlož celý obsah [nového Code.gs](https://raw.githubusercontent.com/Kamdar-Wolf/Script/main/Patreon-Drive/Code.gs). **Není potřeba nic přepisovat.**
-- U položky **Služby (Services)** klikni na **+**, vyber **Drive API**, verzi **v3**, a přidej ji. Projekt ulož. Není potřeba zobrazovat ani ručně měnit manifest. Pokud používáš vlastní standardní Cloud projekt, v něm může být nutné povolit Drive API i v Google Cloud Console.
+1. Otevři [Google Apps Script](https://script.google.com/) a přihlas se účtem, na jehož Disk chceš ukládat soubory.
+2. Klikni na **Nový projekt** (New project).
+3. Nahoře klikni na název projektu a pojmenuj jej například Patreon.
 
-### 2. Nasaď jako webovou aplikaci
+### 2. Vlož připravený kód
 
-Vyber **Nasadit → Nové nasazení → Webová aplikace** (Deploy → New deployment → Web app).
+1. Otevři [celý soubor Code.gs](https://raw.githubusercontent.com/Kamdar-Wolf/Script/main/Patreon-Drive/Code.gs).
+2. Na stránce s kódem stiskni Ctrl+A a Ctrl+C.
+3. Vrať se do Apps Scriptu. Vlevo otevři soubor **Kód.gs** (Code.gs).
+4. Klikni dovnitř editoru kódu, stiskni Ctrl+A a Ctrl+V. Tím nahradíš celý původní obsah.
+5. Stiskni Ctrl+S.
 
-- **Spustit jako:** Já (Me).
-- **Kdo má přístup:** Kdokoli (Anyone – nikoli pouze Kdokoli s Google účtem).
-- Klikni na Nasadit, zvol Google účet a autorizuj projekt na Disku.
+### 3. Vyber složku pro archiv
 
-Přístup Kdokoli zpřístupňuje pouze rozhraní webové aplikace. Bez soukromého párovacího klíče nelze číst ani zapisovat data; složka ani soubory se tím nesdílejí. Pokud správce Google Workspace anonymní přístup zakázal, toto nasazení nelze použít.
+Pokud chceš automaticky vytvořit složku Patreon-archiv, nic neměň a pokračuj krokem 4. Existující instalace si při prázdném nastavení ponechá původní složku.
 
-### 3. Získej jediný párovací kód
+Pokud chceš ukládat do vlastní složky:
 
-- V editoru vyber funkci **setupPatreonDrive** a stiskni **Spustit**.
-- Případně potvrď vlastní autorizaci účtu. Funkce nejprve ověří, že nasazení vrací správné rozhraní bez přihlašovací stránky a že je Drive API dostupné. Pokud něco chybí, zobrazí konkrétní chybu ještě před vytvořením párovacího kódu.
-- Ve spodní části **Protokol spuštění (Execution log)** zkopíruj celý řádek začínající `PDL2|`. Obsahuje adresu i klíč. Neposílej ho nikomu a nezveřejňuj ho.
+1. Otevři [Google Disk](https://drive.google.com/) a dvojklikem otevři požadovanou složku.
+2. Klikni do adresního řádku prohlížeče, stiskni Ctrl+L a Ctrl+C.
+3. V Apps Scriptu najdi nahoře řádek:
 
-### 4. Spáruj Patreon Downloader
+   ```javascript
+   const PDL_FOLDER_ID = '';
+   ```
 
-- [Aktualizuj userscript](https://raw.githubusercontent.com/Kamdar-Wolf/Script/main/Patreon_downloader.user.js) na verzi 2.3.1 nebo novější.
-- V panelu Patreonu vyber **Cíl archivace → Google Disk (online)**.
-- Klikni na **Spárovat Google Disk (1 kód)** a vlož jediný celý řádek PDL2.
-- Použij **Ověřit připojení**. Ve stavu se zobrazí výsledek; test prověří oprávnění a čtení metadat bez zápisu souboru.
-- Klikni na **Spustit**. Automatická složka `Patreon-archiv` bude obsahovat standardní podsložky, například `Patreon/Rukis`. V poli umístění můžeš zvolit vlastní relativní podsložku.
+4. Klikni přesně mezi dva apostrofy a stiskni Ctrl+V. Výsledek bude vypadat například takto (ukázková adresa, nepoužívej ji):
 
-## Pokud jsi již zkoušel starou verzi 2.3.0
+   ```javascript
+   const PDL_FOLDER_ID = 'https://drive.google.com/drive/folders/UKAZKOVE_ID';
+   ```
 
-Nemusíš vytvářet další projekt. Nahraď jeho `Code.gs` novým kódem; pokud jsi již přidal Drive API nebo manifest, nic dalšího s nimi nedělej. Ulož, potom **Nasadit → Spravovat nasazení → Upravit → Nová verze → Nasadit**. Spusť `setupPatreonDrive`. Původní autorizovaná složka se zachová, vydá se nový kód a starý přestane platit. V aktuálním userscriptu jej vlož jedním krokem. Pokud staré připojení již funguje, není nutné je měnit; stále se akceptuje původní adresa /exec a samostatný klíč.
+5. Stiskni Ctrl+S. **Neupravuj žádný jiný výskyt textu PDL_FOLDER_ID ani VLOZTE_ID_SLOZKY.** ID nemusíš z adresy vyjímat.
 
-## Volba jiné cílové složky (nepovinné)
+### 4. Přidej službu Drive API
 
-Pro použití existující složky vlož v `Code.gs` odkaz z její adresní řádky Google Disku mezi uvozovky na řádku `const PDL_FOLDER_ID = '';`. Stačí kompletní odkaz, není potřeba vyjímat ID. Ulož a nasaď novou verzi, spusť setup a použij nový kód. Výchozí složku lze také změnit přes `PDL_DEFAULT_FOLDER` před první inicializací. Soubory ve staré složce se nemažou.
+1. V levém panelu editoru najdi **Služby** (Services).
+2. Pokud již vidíš službu Drive, tento krok přeskoč.
+3. Jinak klikni na **+** vedle Služby, vyber **Drive API**, verzi **v3**, identifikátor **Drive** a klikni na **Přidat**.
+4. Ulož projekt. Manifest appsscript.json nemusíš ručně upravovat. U vlastního standardního Cloud projektu může být nutné povolit Drive API také v Google Cloud Console.
 
-## Co dělat, když připojení nefunguje
+### 5. Nasaď webovou aplikaci
 
-| Hláška | Řešení |
+**Nový projekt:** vpravo nahoře klikni na **Implementovat → Nová implementace** (Deploy → New deployment). Vedle výběru typu klikni na ozubené kolečko a vyber **Webová aplikace**.
+
+**Existující projekt:** klikni na **Implementovat → Spravovat implementace**, vlevo vyber aktivní webovou aplikaci, klikni na tužku a u verze vyber **Nová verze**.
+
+V obou případech nastav:
+
+- **Provést jako:** Já (Me).
+- **Kdo má přístup:** Kdokoli (Anyone), nikoli Kdokoli s účtem Google.
+
+Klikni na **Implementovat**. Pokud Google požádá o autorizaci, vyber svůj účet, zkontroluj požadovaná oprávnění a povol je. Pokud je přístup zakázán správcem účtu, nepokračuj.
+
+### 6. Zkopíruj adresu webové aplikace (důležité)
+
+1. Klikni na **Implementovat → Spravovat implementace**.
+2. Vlevo vyber aktivní implementaci, kterou jsi právě vytvořil nebo aktualizoval.
+3. V části **Webová aplikace → Adresa URL** klikni na **Kopírovat**. Nekopíruj ID implementace uvedené výše ani adresu knihovny.
+4. Zavři okno a v editoru najdi nahoře řádek:
+
+   ```javascript
+   const PDL_WEB_APP_URL = '';
+   ```
+
+5. Klikni mezi dva apostrofy a stiskni Ctrl+V. Výsledek má tento tvar (použij vlastní zkopírovanou adresu):
+
+   ```javascript
+   const PDL_WEB_APP_URL = 'https://script.google.com/macros/s/UKAZKOVA_ADRESA/exec';
+   ```
+
+6. Adresa musí končit **/exec**, nikoli /dev. Stiskni Ctrl+S.
+7. Klikni na **Implementovat → Spravovat implementace**, vyber stejnou implementaci, klikni na tužku, vyber **Nová verze** a klikni na **Implementovat**. Nevytvářej další samostatnou implementaci.
+
+Tento krok je doporučený i při nové instalaci: zabrání chybě automatické detekce URL. Adresa není ID složky Google Disku.
+
+### 7. Vygeneruj párovací kód
+
+1. V horní liště editoru vedle tlačítka **Ladění** otevři rozbalovací nabídku funkcí.
+2. Vyber přesně **setupPatreonDrive**.
+3. Klikni na **Spustit** (trojúhelník). Případně potvrď autorizaci.
+4. Dole se otevře **Protokol spuštění**. Po úspěchu najdi řádek začínající `PDL2|`.
+5. Označ celý text od PDL2 až po konec klíče, bez času a označení protokolu, a stiskni Ctrl+C. Kód nikomu neposílej.
+
+Pokud se objeví červená chyba, nepokračuj k párování. Použij tabulku níže. Každé úspěšné opakované spuštění setup vytvoří nový klíč a zneplatní předchozí.
+
+### 8. Připoj Patreon Downloader
+
+1. Otevři [instalační odkaz userscriptu](https://raw.githubusercontent.com/Kamdar-Wolf/Script/main/Patreon_downloader.user.js) a potvrď instalaci či aktualizaci ve správci userscriptů (verze 2.3.1 nebo novější).
+2. Otevři Patreon, přihlas se a obnov stránku klávesou F5.
+3. V panelu downloaderu vyber **Cíl archivace → Google Disk (online)**.
+4. Klikni na **Spárovat Google Disk (1 kód)**, vlož celý párovací řádek pomocí Ctrl+V a potvrď.
+5. Klikni na **Ověřit připojení**. Tento test nezapisuje soubor.
+6. Zkus archivovat jeden příspěvek a ověř soubory pomocí **Otevřít složku na Disku**. Teprve potom spusť větší archivaci. Karta Patreonu musí zůstat otevřená.
+
+## Aktualizace existující instalace
+
+Postupuj podle kroků 2–8, použij stávající projekt a stejnou implementaci. Pokud chceš zachovat dříve vybranou složku, ponech PDL_FOLDER_ID prázdné nebo zadej původní složku. Starý párovací kód po úspěšném setup nahraď novým. Funkční instalaci není nutné měnit jen kvůli této dokumentaci.
+
+## Řešení chyb
+
+| Hláška | Co přesně udělat |
 |---|---|
-| Aplikace nevrací veřejné rozhraní / Google požaduje přihlášení | Zkontroluj nastavení nasazení: Spustit jako Já, přístup Kdokoli. Nasadit novou verzi. |
-| Nasazená je stará verze | Ulož Code.gs, aktualizuj nasazení na Novou verzi. Nestačí pouze uložit editor. |
-| Drive API není povoleno | U Služby klikni +, přidej Drive API v3. Znovu spusť setup. |
-| Projekt nemá oprávnění k Disku | Spusť setup a potvrď oprávnění svého Google účtu. Pokud je Google zablokoval, ověř zásady účtu. |
-| Kód je neplatný nebo zrušený | Zkopíruj nejnovější celý řádek PDL2, nikoli jen 64znakový klíč. Každé nové spuštění setup starý klíč zneplatní. |
-| Síťová chyba | Zkontroluj, zda má správce userscriptů povolený přístup k script.google.com a script.googleusercontent.com. |
-| Nelze otevřít složku | Ověř, že patří správnému Google účtu a je zapisovatelná. |
+| Automatická detekce URL selhala / nejdřív projekt nasaď | Proveď krok 6. Zkontroluj, že PDL_WEB_APP_URL není prázdné. |
+| PDL_WEB_APP_URL není platná | Znovu zkopíruj adresu z části Webová aplikace → Adresa URL. Musí končit /exec. |
+| Aplikace nevrací veřejné rozhraní / stará verze | Proveď krok 5 pro existující projekt, zkontroluj Já a Kdokoli, vyber Nová verze. |
+| Drive API není povoleno | Proveď krok 4 a znovu spusť setup. |
+| Projekt nemá oprávnění k Disku | Spusť setup a potvrď oprávnění svého účtu. |
+| Kód je neplatný nebo zrušený | Zopakuj kroky 7 a 8 s nejnovějším celým řádkem PDL2. |
+| Síťová chyba | Zkontroluj přístup správce userscriptů k script.google.com a script.googleusercontent.com. |
+| Nelze otevřít složku | Zkontroluj účet, oprávnění ke složce a hodnotu PDL_FOLDER_ID podle kroku 3. |
 
-Pokud nepomůže, pošli pouze text chybové hlášky z panelu. **Nikdy neposílej párovací řádek.**
+Pokud chyba trvá, pošli text chyby nebo snímek editoru bez párovacího klíče. Nikdy nesdílej celý řádek PDL2.
 
 ## Co funguje
 
