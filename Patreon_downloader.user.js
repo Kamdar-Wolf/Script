@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Patreon Downloader & Offline Gallery
 // @namespace    https://patreon.com/
-// @version      2.3.1
+// @version      2.3.2
 // @description  Stahuje posty, plná rozlišení obrázků, přílohy a vytváří offline HTML galerii s moderním lightboxem ve stylu Patreonu.
 // @author       Kamdar
 // @match        https://www.patreon.com/*
@@ -2515,6 +2515,15 @@
             }
             return out;
         }
+        function cloudLink(file){return /^[\w-]{10,}$/.test(file?.driveId||'')?'https://drive.google.com/file/d/'+file.driveId+'/view':'';}
+        function mediaSource(node,file,thumb=false){
+            const id=file.driveId;
+            const urls=[file.relativePath];
+            if(node.tagName==='IMG'&&/^[\w-]{10,}$/.test(id||''))urls.push('https://drive.google.com/thumbnail?id='+id+'&sz=w'+(thumb?'640':'2048'));
+            let index=0;
+            node.onerror=()=>{if(++index<urls.length){node.src=urls[index];return;}node.onerror=null;node.title='Médium není dostupné. Použij odkaz na Google Disk.';};
+            node.src=urls[0];
+        }
         function link(path,text){const a=make('a',text);a.href=path;a.target='_blank';a.rel='noopener';return a;}
         function button(text,fn){const b=make('button',text);b.type='button';b.onclick=fn;return b;}
         function option(el,value,label){const o=make('option',label);o.value=value;el.append(o);}
@@ -2542,21 +2551,21 @@
                 images+=fs.filter(f=>f.type==='image').length;videos+=fs.filter(f=>f.type==='video'||f.type==='audio').length;attachments+=(p.attachments||[]).length;
                 const article=make('article',null,'post');
                 const thumb=media.find(f=>f.type==='image');
-                if(thumb){const img=make('img',null,'thumb');img.src=thumb.relativePath;img.alt=p.title;img.loading='lazy';img.onclick=()=>open(first+media.indexOf(thumb));article.append(img);}
+                if(thumb){const img=make('img',null,'thumb');mediaSource(img,thumb,true);img.alt=p.title;img.loading='lazy';img.onclick=()=>open(first+media.indexOf(thumb));article.append(img);}
                 else if(media.length){const tile=button('▶ Přehrát média',()=>open(first));tile.className='placeholder';article.append(tile);}
                 else{const ph=make('div','Příspěvek bez náhledu','placeholder');article.append(ph);}
                 const body=make('div',null,'body');
                 body.append(make('h2',p.title),make('div',p.creator+' · '+(p.date||'Neznámé datum'),'muted'));
                 body.append(make('p',(p.tags||[]).map(t=>'#'+t).join(' '),'tags'));
                 const actions=make('div',null,'actions');
-                if(p.htmlPostPath)actions.append(link(p.htmlPostPath,'Celý příspěvek'));
+                if(p.htmlPostPath)actions.append(link(p.htmlPostPath,'Celý příspěvek'));if(cloudLink({driveId:p.htmlDriveId}))actions.append(link(cloudLink({driveId:p.htmlDriveId}),'Příspěvek na Disku'));if(thumb&&cloudLink(thumb))actions.append(link(cloudLink(thumb),'Obrázek na Disku'));
                 if(media.length)actions.append(button('Média ('+media.length+')',()=>open(first)));
                 actions.append(button(favorite(p)?'★ Oblíbené':'☆ Oblíbit',()=>pref(p,'favorite',!favorite(p))),button(hidden(p)?'Zobrazit':'Skrýt',()=>pref(p,'hidden',!hidden(p))));
                 const rate=make('select');rate.setAttribute('aria-label','Hodnocení');option(rate,'0','Bez hodnocení');for(let n=1;n<=5;n++)option(rate,String(n),'★'.repeat(n));rate.value=String(rating(p));rate.onchange=()=>pref(p,'rating',Number(rate.value));actions.append(rate);
                 actions.append(button('Vlastní tagy',()=>{const v=prompt('Vlastní tagy',preferences[id(p)]?.tags||'');if(v!==null)pref(p,'tags',v);}));
                 body.append(actions);
                 const localTags=preferences[id(p)]?.tags;if(localTags)body.append(make('div',localTags,'muted'));
-                if(p.attachments?.length){const list=make('details');list.append(make('summary','Přílohy ('+p.attachments.length+')'));for(const a of p.attachments){const line=make('div',null,'file');line.append(link(a.relativePath,a.name||a.fileName||'Soubor'));list.append(line);}body.append(list);}
+                if(p.attachments?.length){const list=make('details');list.append(make('summary','Přílohy ('+p.attachments.length+')'));for(const a of p.attachments){const line=make('div',null,'file');line.append(link(a.relativePath,a.name||a.fileName||'Soubor'));if(cloudLink(a))line.append(document.createTextNode(' · '),link(cloudLink(a),'Google Disk'));list.append(line);}body.append(list);}
                 article.append(body);grid.append(article);
             }
             $('stats').textContent=filtered.length+' příspěvků · '+images+' obrázků · '+attachments+' příloh · '+videos+' video/audio';
@@ -2569,10 +2578,10 @@
         function show(){
             const item=slides[position];if(!item)return;
             const stage=$('stage');stage.textContent='';
-            const node=make(item.f.type==='image'?'img':item.f.type);node.src=item.f.relativePath;
+            const node=make(item.f.type==='image'?'img':item.f.type);mediaSource(node,item.f);
             if(item.f.type!=='image'){node.controls=true;node.preload='metadata';}
             node.id='active-media';stage.append(node);$('slideTitle').textContent=item.p.title+' · '+(position+1)+' / '+slides.length;
-            $('origin').href=item.p.htmlPostPath||item.f.relativePath;put('last',{id:id(item.p),path:item.f.relativePath});
+            $('origin').href=cloudLink(item.f)||item.p.htmlPostPath||item.f.relativePath;$('origin').textContent=cloudLink(item.f)?'Originál na Disku':'Příspěvek';put('last',{id:id(item.p),path:item.f.relativePath});
             transform();
         }
         function transform(){const n=$('active-media');if(n?.tagName==='IMG')n.style.transform='translate('+pan.x+'px,'+pan.y+'px) scale('+zoom+')';}
@@ -2597,7 +2606,7 @@
 
     function buildGallery(name,posts) {
         const payload=JSON.stringify({name,posts}).replace(/</g,'\\u003c');
-        return `<!doctype html><html lang="cs"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' file:; media-src 'self' file:"><title>${escapeHtml(name)} | Patreon archiv</title>
+        return `<!doctype html><html lang="cs"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' file: https://drive.google.com https://*.googleusercontent.com; media-src 'self' file:"><title>${escapeHtml(name)} | Patreon archiv</title>
 <style>
 *{box-sizing:border-box}body{--bg:#101217;--panel:#1b2029;--text:#edf1f7;--muted:#a4aebc;--border:#364050;--accent:#77b7ff;margin:0;background:var(--bg);color:var(--text);font:15px system-ui,sans-serif}body.light{--bg:#eef2f6;--panel:white;--text:#17212d;--muted:#576475;--border:#cbd5e1;--accent:#075ea9}header{position:sticky;top:0;z-index:2;background:var(--panel);padding:18px 4vw;border-bottom:1px solid var(--border)}h1{font-size:24px;margin:0 0 8px}h2{font-size:17px;margin:0 0 5px;line-height:1.35}.filters,.actions,.tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap}input,select,button,a{font:inherit}input,select,button{padding:9px 11px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px}button{cursor:pointer}button:hover{border-color:var(--accent)}a{color:var(--accent);text-decoration:none;overflow-wrap:anywhere}a:hover{text-decoration:underline}#search{flex:1;min-width:190px}.muted,#stats{color:var(--muted);font-size:13px}.grid,.mosaic,.list,.timeline{padding:20px 4vw;display:grid;gap:16px;grid-template-columns:repeat(auto-fill,minmax(255px,1fr))}.mosaic{display:block;columns:260px;column-gap:16px}.mosaic article{break-inside:avoid;margin-bottom:16px}.mosaic .thumb{height:auto;max-height:420px;object-fit:contain}.list,.timeline{grid-template-columns:1fr}.list article{display:flex}.list .thumb,.list .placeholder{width:160px;height:120px;flex-shrink:0}.timeline article{border-left:4px solid var(--accent)}.post{min-width:0;background:var(--panel);border:1px solid var(--border);border-radius:12px;overflow:hidden}.body{padding:15px;min-width:0;flex:1}.thumb{width:100%;height:220px;object-fit:contain;background:#090b10;cursor:zoom-in;display:block}.placeholder{height:120px;width:100%;display:grid;place-items:center;color:var(--muted)}.tags{color:var(--accent);font-size:12px;overflow-wrap:anywhere}.actions button,.actions select{padding:5px 8px;font-size:12px}.file{margin:8px 0}.post details{margin-top:12px;font-size:13px}.post summary{cursor:pointer}#empty{text-align:center;padding:40px}#modal[hidden],#empty[hidden]{display:none}#modal{position:fixed;inset:0;background:#08090dee;z-index:9;display:flex;flex-direction:column;color:white}.tools{padding:10px;background:#1a202b}#stage{flex:1;min-height:0;overflow:hidden;display:flex;align-items:center;justify-content:center;touch-action:none}#stage img{max-width:95%;max-height:96%;object-fit:contain;cursor:grab}#stage img.native{max-width:none;max-height:none}#stage video{max-width:95%;max-height:96%}#stage audio{width:min(90%,650px)}#slideTitle{flex:1;min-width:130px}#interval{width:65px}@media(max-width:600px){header{position:relative}.grid{grid-template-columns:1fr}.list .thumb{width:90px}.tools button{padding:5px}}
 </style></head><body><header><h1>${escapeHtml(name)}</h1><p id="stats"></p><div class="filters"><input id="search" placeholder="Hledat název, tag, text, komentář, přílohu…"><select id="creator" aria-label="Autor"><option value="">Všichni autoři</option></select><select id="tag" aria-label="Tag"><option value="">Všechny tagy</option></select><select id="mode" aria-label="Filtr"><option value="">Vše</option><option value="favorites">Oblíbené</option><option value="hidden">Skryté</option></select><select id="sort" aria-label="Řazení"><option value="newest">Nejnovější</option><option value="oldest">Nejstarší</option><option value="title">Název</option><option value="rating">Hodnocení</option></select><select id="layout" aria-label="Zobrazení"><option value="grid">Mřížka</option><option value="list">Seznam</option><option value="mosaic">Mozaika</option><option value="timeline">Časová osa</option></select><button id="theme">Světlý / tmavý</button><button id="resume">Pokračovat v prohlížení</button></div></header>
@@ -2619,17 +2628,20 @@
     }
     function openDriveCatalog(){
         if(!driveEnabled()||!validDrivePair(drivePair))return;
-        const url=URL.createObjectURL(new Blob([buildDriveCatalog()],{type:'text/html'}));
+        const url=URL.createObjectURL(new Blob([buildGallery('Patreon – online galerie',Object.values(archive.scopes).filter(s=>s.target===archiveTarget()).flatMap(s=>Object.values(s.posts).filter(p=>p.record).map(p=>galleryRecord(p.record,s,true))))],{type:'text/html'}));
         window.open(url,'_blank','noopener,noreferrer');
         setTimeout(()=>URL.revokeObjectURL(url),60000);
     }
     function galleryRecord(record,scope,central) {
         const prefix=central?localPath(scope.folder)+'/':'';
         const mapPath=p=>validPath(p)?prefix+localPath(p):'';
+        const entries=Object.values(scope.posts?.[record.id]?.files||{});
+        const driveIdFor=p=>entries.find(f=>f.done&&f.path===p&&validDriveId(f.driveId))?.driveId;
         return {...record,creator:scope.creator,
+            htmlDriveId:driveIdFor(record.htmlPostPath),
             htmlPostPath:mapPath(record.htmlPostPath),
-            images:(record.images||[]).filter(f=>validPath(f.relativePath)).map(f=>({...f,relativePath:mapPath(f.relativePath),origUrl:undefined})),
-            attachments:(record.attachments||[]).filter(f=>validPath(f.relativePath)).map(f=>({...f,relativePath:mapPath(f.relativePath),url:undefined})),
+            images:(record.images||[]).filter(f=>validPath(f.relativePath)).map(f=>({...f,relativePath:mapPath(f.relativePath),driveId:driveIdFor(f.relativePath),origUrl:undefined})),
+            attachments:(record.attachments||[]).filter(f=>validPath(f.relativePath)).map(f=>({...f,relativePath:mapPath(f.relativePath),driveId:driveIdFor(f.relativePath),url:undefined})),
             url:undefined};
     }
     async function generateAndSaveGallery() {
