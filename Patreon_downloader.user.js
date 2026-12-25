@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Patreon Downloader & Offline Gallery
 // @namespace    https://patreon.com/
-// @version      2.3.2
+// @version      2.3.3
 // @description  Stahuje posty, plná rozlišení obrázků, přílohy a vytváří offline HTML galerii s moderním lightboxem ve stylu Patreonu.
 // @author       Kamdar
 // @match        https://www.patreon.com/*
@@ -2520,11 +2520,12 @@
             const id=file.driveId;
             const urls=[file.relativePath];
             if(node.tagName==='IMG'&&/^[\w-]{10,}$/.test(id||''))urls.push('https://drive.google.com/thumbnail?id='+id+'&sz=w'+(thumb?'640':'2048'));
+            if(node.tagName==='IMG'&&/^data:image\/(jpeg|png|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(file.embeddedThumb||''))urls.splice(1,0,file.embeddedThumb);
             let index=0;
             node.onerror=()=>{if(++index<urls.length){node.src=urls[index];return;}node.onerror=null;node.title='Médium není dostupné. Použij odkaz na Google Disk.';};
             node.src=urls[0];
         }
-        function link(path,text){const a=make('a',text);a.href=path;a.target='_blank';a.rel='noopener';return a;}
+        function link(path,text){const a=make('a',text);a.href=path;a.target='_blank';a.rel='noopener';if(path.startsWith('https://drive.google.com/')){const wrap=make('span');wrap.append(a,document.createTextNode(' '),button('Kopírovat URL',()=>{try{if(navigator.clipboard?.writeText){navigator.clipboard.writeText(path).catch(()=>prompt('Zkopíruj adresu do nové karty:',path));}else prompt('Zkopíruj adresu do nové karty:',path);}catch{prompt('Zkopíruj adresu do nové karty:',path);}}));return wrap;}return a;}
         function button(text,fn){const b=make('button',text);b.type='button';b.onclick=fn;return b;}
         function option(el,value,label){const o=make('option',label);o.value=value;el.append(o);}
         [...new Set(all.map(p=>p.creator))].sort().forEach(x=>option($('creator'),x,x));
@@ -2606,7 +2607,7 @@
 
     function buildGallery(name,posts) {
         const payload=JSON.stringify({name,posts}).replace(/</g,'\\u003c');
-        return `<!doctype html><html lang="cs"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' file: https://drive.google.com https://*.googleusercontent.com; media-src 'self' file:"><title>${escapeHtml(name)} | Patreon archiv</title>
+        return `<!doctype html><html lang="cs"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' file: data: https://drive.google.com https://*.googleusercontent.com; media-src 'self' file:"><title>${escapeHtml(name)} | Patreon archiv</title>
 <style>
 *{box-sizing:border-box}body{--bg:#101217;--panel:#1b2029;--text:#edf1f7;--muted:#a4aebc;--border:#364050;--accent:#77b7ff;margin:0;background:var(--bg);color:var(--text);font:15px system-ui,sans-serif}body.light{--bg:#eef2f6;--panel:white;--text:#17212d;--muted:#576475;--border:#cbd5e1;--accent:#075ea9}header{position:sticky;top:0;z-index:2;background:var(--panel);padding:18px 4vw;border-bottom:1px solid var(--border)}h1{font-size:24px;margin:0 0 8px}h2{font-size:17px;margin:0 0 5px;line-height:1.35}.filters,.actions,.tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap}input,select,button,a{font:inherit}input,select,button{padding:9px 11px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px}button{cursor:pointer}button:hover{border-color:var(--accent)}a{color:var(--accent);text-decoration:none;overflow-wrap:anywhere}a:hover{text-decoration:underline}#search{flex:1;min-width:190px}.muted,#stats{color:var(--muted);font-size:13px}.grid,.mosaic,.list,.timeline{padding:20px 4vw;display:grid;gap:16px;grid-template-columns:repeat(auto-fill,minmax(255px,1fr))}.mosaic{display:block;columns:260px;column-gap:16px}.mosaic article{break-inside:avoid;margin-bottom:16px}.mosaic .thumb{height:auto;max-height:420px;object-fit:contain}.list,.timeline{grid-template-columns:1fr}.list article{display:flex}.list .thumb,.list .placeholder{width:160px;height:120px;flex-shrink:0}.timeline article{border-left:4px solid var(--accent)}.post{min-width:0;background:var(--panel);border:1px solid var(--border);border-radius:12px;overflow:hidden}.body{padding:15px;min-width:0;flex:1}.thumb{width:100%;height:220px;object-fit:contain;background:#090b10;cursor:zoom-in;display:block}.placeholder{height:120px;width:100%;display:grid;place-items:center;color:var(--muted)}.tags{color:var(--accent);font-size:12px;overflow-wrap:anywhere}.actions button,.actions select{padding:5px 8px;font-size:12px}.file{margin:8px 0}.post details{margin-top:12px;font-size:13px}.post summary{cursor:pointer}#empty{text-align:center;padding:40px}#modal[hidden],#empty[hidden]{display:none}#modal{position:fixed;inset:0;background:#08090dee;z-index:9;display:flex;flex-direction:column;color:white}.tools{padding:10px;background:#1a202b}#stage{flex:1;min-height:0;overflow:hidden;display:flex;align-items:center;justify-content:center;touch-action:none}#stage img{max-width:95%;max-height:96%;object-fit:contain;cursor:grab}#stage img.native{max-width:none;max-height:none}#stage video{max-width:95%;max-height:96%}#stage audio{width:min(90%,650px)}#slideTitle{flex:1;min-width:130px}#interval{width:65px}@media(max-width:600px){header{position:relative}.grid{grid-template-columns:1fr}.list .thumb{width:90px}.tools button{padding:5px}}
 </style></head><body><header><h1>${escapeHtml(name)}</h1><p id="stats"></p><div class="filters"><input id="search" placeholder="Hledat název, tag, text, komentář, přílohu…"><select id="creator" aria-label="Autor"><option value="">Všichni autoři</option></select><select id="tag" aria-label="Tag"><option value="">Všechny tagy</option></select><select id="mode" aria-label="Filtr"><option value="">Vše</option><option value="favorites">Oblíbené</option><option value="hidden">Skryté</option></select><select id="sort" aria-label="Řazení"><option value="newest">Nejnovější</option><option value="oldest">Nejstarší</option><option value="title">Název</option><option value="rating">Hodnocení</option></select><select id="layout" aria-label="Zobrazení"><option value="grid">Mřížka</option><option value="list">Seznam</option><option value="mosaic">Mozaika</option><option value="timeline">Časová osa</option></select><button id="theme">Světlý / tmavý</button><button id="resume">Pokračovat v prohlížení</button></div></header>
@@ -2626,11 +2627,18 @@
         rows.sort((a,b)=>b.date.localeCompare(a.date));
         return `<!doctype html><html lang="cs"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>Patreon – Google Disk</title><style>body{background:#12151b;color:#e8eef8;font:16px system-ui;max-width:980px;margin:2rem auto;padding:0 1rem}a{color:#8acbff;overflow-wrap:anywhere}details{background:#202631;padding:1rem;margin:.5rem 0;border-radius:.5rem}summary{cursor:pointer}li{margin:.5rem 0}</style><h1>Patreon – online katalog</h1><p>${rows.length} příspěvků z historie tohoto prohlížeče. Odkazy vyžadují přístup k souborům na Google Disku.</p>${rows.map(r=>r.html).join('')}</html>`;
     }
-    function openDriveCatalog(){
+    async function openDriveCatalog(){
         if(!driveEnabled()||!validDrivePair(drivePair))return;
-        const url=URL.createObjectURL(new Blob([buildGallery('Patreon – online galerie',Object.values(archive.scopes).filter(s=>s.target===archiveTarget()).flatMap(s=>Object.values(s.posts).filter(p=>p.record).map(p=>galleryRecord(p.record,s,true))))],{type:'text/html'}));
-        window.open(url,'_blank','noopener,noreferrer');
-        setTimeout(()=>URL.revokeObjectURL(url),60000);
+        const tab=window.open('about:blank','_blank');
+        if(!tab){addLog('Povol vyskakovací okna pro online galerii.','warn');return;}
+        tab.opener=null;tab.document.body.textContent='Načítám soukromé náhledy…';
+        try{
+            const posts=Object.values(archive.scopes).filter(s=>s.target===archiveTarget()).flatMap(s=>Object.values(s.posts).filter(p=>p.record).map(p=>galleryRecord(p.record,s,true)));
+            await embedDriveThumbs(posts);
+            const url=URL.createObjectURL(new Blob([buildGallery('Patreon – online galerie',posts)],{type:'text/html'}));
+            tab.location.replace(url);
+            setTimeout(()=>URL.revokeObjectURL(url),60000);
+        }catch(e){tab.document.body.textContent='Galerii nelze otevřít: '+e.message;}
     }
     function galleryRecord(record,scope,central) {
         const prefix=central?localPath(scope.folder)+'/':'';
@@ -2640,13 +2648,37 @@
         return {...record,creator:scope.creator,
             htmlDriveId:driveIdFor(record.htmlPostPath),
             htmlPostPath:mapPath(record.htmlPostPath),
-            images:(record.images||[]).filter(f=>validPath(f.relativePath)).map(f=>({...f,relativePath:mapPath(f.relativePath),driveId:driveIdFor(f.relativePath),origUrl:undefined})),
-            attachments:(record.attachments||[]).filter(f=>validPath(f.relativePath)).map(f=>({...f,relativePath:mapPath(f.relativePath),driveId:driveIdFor(f.relativePath),url:undefined})),
+            images:(record.images||[]).filter(f=>validPath(f.relativePath)).map(f=>({...f,relativePath:mapPath(f.relativePath),driveId:driveIdFor(f.relativePath),archivePath:scope.folder+'/'+f.relativePath,origUrl:undefined})),
+            attachments:(record.attachments||[]).filter(f=>validPath(f.relativePath)).map(f=>({...f,relativePath:mapPath(f.relativePath),driveId:driveIdFor(f.relativePath),archivePath:scope.folder+'/'+f.relativePath,url:undefined})),
             url:undefined};
+    }
+    const embeddedThumbCache=new Map();
+    async function embedDriveThumbs(posts){
+        if(!driveEnabled())return;
+        let budget=12000000, failed=0, unsupported=false;
+        for(const p of posts){
+            for(const f of [...(p.images||[]),...(p.attachments||[])]){
+                if(!f.driveId||!f.archivePath||!/\.(jpe?g|png|gif|webp|bmp|avif)$/i.test(f.archivePath))continue;
+                if(budget<=0||unsupported)break;
+                const key=archiveTarget()+'|'+f.driveId;
+                let thumb=embeddedThumbCache.get(key);
+                if(!thumb){
+                    try{const response=await driveCall('thumbnail',{path:f.archivePath});thumb=response.thumbnail;}
+                    catch(e){failed++;if(/požadavek|akce/i.test(e.message))unsupported=true;continue;}
+                    if(thumb&&/^data:image\/(jpeg|png|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(thumb)){
+                        if(embeddedThumbCache.size>=200)embeddedThumbCache.delete(embeddedThumbCache.keys().next().value);
+                        embeddedThumbCache.set(key,thumb);
+                    }
+                }
+                if(thumb&&thumb.length<=budget){f.embeddedThumb=thumb;budget-=thumb.length;}
+            }
+        }
+        if(failed)addLog('Některé cloudové náhledy nelze vložit ('+failed+'). Ověř aktualizaci GAS.','warn');
     }
     async function generateAndSaveGallery() {
         updateHUDStatus('Ukládám galerie a katalog…');
         const own=STATE.galleryCatalog.map(p=>galleryRecord(p,activeScope,false));
+        await embedDriveThumbs(own);
         let result=await downloadTextFileGM(buildGallery(STATE.creatorName,own),STATE.baseFolder+'/gallery.html');
         if(!result.ok)throw new Error('Zápis vlastní galerie selhal: '+(result.error||'neznámá chyba'));
         result=await downloadTextFileGM(JSON.stringify({schema:2,creator:STATE.creatorName,scope:activeScope},null,2),STATE.baseFolder+'/catalog.json','application/json');
@@ -2659,6 +2691,7 @@
         }
         persistArchive();
         const all=Object.values(archive.scopes).filter(s=>validPath(s.folder)&&(s.target||'local')===archiveTarget()).flatMap(scope=>Object.values(scope.posts).filter(p=>p.record).map(p=>galleryRecord(p.record,scope,true)));
+        await embedDriveThumbs(all);
         result=await downloadTextFileGM(buildGallery('Patreon – všichni autoři',all),'Patreon-gallery.html');
         if(!result.ok)throw new Error('Zápis centrální galerie selhal: '+(result.error||'neznámá chyba'));
     }
