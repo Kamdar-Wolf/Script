@@ -120,12 +120,17 @@ function doPost(e) {
     const parts = pdlPath_(req.path);
     if (req.action === 'thumbnail') {
       const file = pdlResolve_(id,parts,false);
-      if (!file || file.trashed || !/^image\//i.test(file.mimeType)) return pdlJson_({ok:true,thumbnail:null});
-      const blob = DriveApp.getFileById(file.id).getThumbnail();
-      if (!blob) return pdlJson_({ok:true,thumbnail:null});
-      const mime = blob.getContentType(), bytes = blob.getBytes();
-      if (!/^image\/(jpeg|png|gif|webp)$/i.test(mime) || bytes.length > 200000) return pdlJson_({ok:true,thumbnail:null});
-      return pdlJson_({ok:true,thumbnail:'data:'+mime+';base64,'+Utilities.base64Encode(bytes)});
+      if (!file || file.trashed) return pdlJson_({ok:true,thumbnail:null,reason:'NOT_FOUND'});
+      let blob;
+      try { blob = DriveApp.getFileById(file.id).getThumbnail(); } catch (_) {}
+      if (blob) {
+        const bytes=blob.getBytes(), mime=pdlImageMime_(bytes);
+        if (mime && bytes.length<=2000000) return pdlJson_({ok:true,thumbnail:'data:'+mime+';base64,'+Utilities.base64Encode(bytes),source:'thumbnail'});
+      }
+      if (Number(file.size||0)>4000000) return pdlJson_({ok:true,thumbnail:null,reason:'ORIGINAL_TOO_LARGE',mime:file.mimeType,size:file.size});
+      const original=DriveApp.getFileById(file.id).getBlob().getBytes(), mime=pdlImageMime_(original);
+      if (!mime || original.length>4000000) return pdlJson_({ok:true,thumbnail:null,reason:'UNSUPPORTED_IMAGE',mime:file.mimeType,size:file.size});
+      return pdlJson_({ok:true,thumbnail:'data:'+mime+';base64,'+Utilities.base64Encode(original),source:'original'});
     }
     if (req.action === 'stat') {
       const file = pdlResolve_(id,parts,false);
@@ -206,4 +211,13 @@ function pdlResolve_(root,parts,create) {
 }
 function pdlMetadata_(file) {
   return file && {id:file.id,size:Number(file.size || 0),sha256:file.sha256Checksum||null};
+}
+
+function pdlImageMime_(bytes) {
+  const b=bytes.slice(0,12).map(x=>x&255);
+  if(b[0]===255&&b[1]===216&&b[2]===255)return 'image/jpeg';
+  if(b.slice(0,8).join(',')==='137,80,78,71,13,10,26,10')return 'image/png';
+  if(b.slice(0,6).join(',')==='71,73,70,56,55,97'||b.slice(0,6).join(',')==='71,73,70,56,57,97')return 'image/gif';
+  if(b.slice(0,4).join(',')==='82,73,70,70'&&b.slice(8,12).join(',')==='87,69,66,80')return 'image/webp';
+  return null;
 }
