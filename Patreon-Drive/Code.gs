@@ -116,8 +116,17 @@ function doPost(e) {
       return pdlJson_({ok:true,version:1,bridgeVersion:2,rootId:id,rootName:root.name});
     }
     if (req.rootId !== id) throw pdlErr_('FOLDER','Cílová složka se změnila. Proveďte nové párování.');
-    if (!['stat','begin'].includes(req.action)) throw pdlErr_('BAD_REQUEST','Nepodporovaná akce.');
+    if (!['stat','begin','thumbnail'].includes(req.action)) throw pdlErr_('BAD_REQUEST','Nepodporovaná akce.');
     const parts = pdlPath_(req.path);
+    if (req.action === 'thumbnail') {
+      const file = pdlResolve_(id,parts,false);
+      if (!file || file.trashed || !/^image\//i.test(file.mimeType)) return pdlJson_({ok:true,thumbnail:null});
+      const blob = DriveApp.getFileById(file.id).getThumbnail();
+      if (!blob) return pdlJson_({ok:true,thumbnail:null});
+      const mime = blob.getContentType(), bytes = blob.getBytes();
+      if (!/^image\/(jpeg|png|gif|webp)$/i.test(mime) || bytes.length > 200000) return pdlJson_({ok:true,thumbnail:null});
+      return pdlJson_({ok:true,thumbnail:'data:'+mime+';base64,'+Utilities.base64Encode(bytes)});
+    }
     if (req.action === 'stat') {
       const file = pdlResolve_(id,parts,false);
       return pdlJson_({ok:true,file:pdlMetadata_(file)});
