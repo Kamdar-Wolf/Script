@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Patreon Downloader & Offline Gallery
 // @namespace    https://patreon.com/
-// @version      2.3.5
+// @version      2.3.6
 // @description  Stahuje posty, plná rozlišení obrázků, přílohy a vytváří offline HTML galerii s moderním lightboxem ve stylu Patreonu.
 // @author       Kamdar
 // @match        https://www.patreon.com/*
@@ -1071,7 +1071,7 @@
                     <button class="pdl-btn pdl-btn-secondary" id="pdl-log-copy">Kopírovat log</button>
                 </div>
                 <div class="pdl-logs" id="pdl-logs">
-                    <div class="pdl-log-line pdl-log-info">[Systém] Skript připraven (v2.3.1). Klikněte na Spustit.</div>
+                    <div class="pdl-log-line pdl-log-info">[Systém] Skript připraven (v2.3.6). Klikněte na Spustit.</div>
                 </div>
             </div>
         `;
@@ -1189,7 +1189,7 @@
         }
     }
 
-    const sessionLog=['[Systém] Skript připraven (v2.3.1).'];
+    const sessionLog=['[Systém] Skript připraven (v2.3.6).'];
     function addLog(msg,type='info'){
         const text='['+new Date().toLocaleTimeString()+'] '+String(msg);
         sessionLog.push(text);
@@ -2659,12 +2659,14 @@
     const embeddedThumbCache=new Map();
     async function embedDriveThumbs(posts){
         if(!driveEnabled())return;
+        const cancellable=STATE.isRunning;
         let budget=12000000, failed=0, missing=0, empty=0, loaded=0, attempted=0;
         const seen=new Map();
-        for(const p of posts){
+        thumbnails: for(const p of posts){
             for(const f of [...(p.images||[]),...(p.attachments||[])]){
+                if(cancellable&&STATE.shouldStop)break thumbnails;
                 if(!f.archivePath||!/\.(jpe?g|png|gif|webp|bmp|avif)$/i.test(f.archivePath))continue;
-                if(budget<=0)break;
+                if(budget<=0)break thumbnails;
                 if(seen.has(f.archivePath)){Object.assign(f,seen.get(f.archivePath));continue;}
                 attempted++;
                 try{
@@ -2681,11 +2683,11 @@
                         if(thumb&&/^data:image\/(jpeg|png|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(thumb)){
                             if(embeddedThumbCache.size>=200)embeddedThumbCache.delete(embeddedThumbCache.keys().next().value);
                             embeddedThumbCache.set(key,thumb);
-                        }else{empty++;addLog('Galerie: GAS nevrátil náhled: '+f.archivePath,'warn');thumb=null;}
+                        }else{empty++;addLog('Galerie: GAS nevrátil náhled ('+(response.reason||'bez důvodu – ověř verzi GAS')+'): '+f.archivePath,'warn');thumb=null;}
                     }
                     if(thumb&&thumb.length<=budget){f.embeddedThumb=thumb;budget-=thumb.length;loaded++;}
                     seen.set(f.archivePath,{driveId:f.driveId,embeddedThumb:f.embeddedThumb});
-                }catch(e){failed++;addLog('Galerie: '+f.archivePath+' — '+e.message,'warn');if(/Neplatný požadavek|Nepodporovaná akce|Neplatný nebo zrušený/i.test(e.message))break;}
+                }catch(e){if(cancellable&&STATE.shouldStop)break thumbnails;failed++;addLog('Galerie: '+f.archivePath+' — '+e.message,'warn');if(/Neplatný požadavek|Nepodporovaná akce|Neplatný nebo zrušený/i.test(e.message))break;}
             }
         }
         const summary='Náhledy: '+loaded+'/'+attempted+'; chybí soubor: '+missing+'; bez náhledu: '+empty+'; chyby: '+failed;
@@ -2696,6 +2698,7 @@
         updateHUDStatus('Ukládám galerie a katalog…');
         const own=STATE.galleryCatalog.map(p=>galleryRecord(p,activeScope,false));
         await embedDriveThumbs(own);
+        if(STATE.isRunning&&STATE.shouldStop)return;
         let result=await downloadTextFileGM(buildGallery(STATE.creatorName,own),STATE.baseFolder+'/gallery.html');
         if(!result.ok)throw new Error('Zápis vlastní galerie selhal: '+(result.error||'neznámá chyba'));
         result=await downloadTextFileGM(JSON.stringify({schema:2,creator:STATE.creatorName,scope:activeScope},null,2),STATE.baseFolder+'/catalog.json','application/json');
@@ -2709,6 +2712,7 @@
         persistArchive();
         const all=Object.values(archive.scopes).filter(s=>validPath(s.folder)&&(s.target||'local')===archiveTarget()).flatMap(scope=>Object.values(scope.posts).filter(p=>p.record).map(p=>galleryRecord(p.record,scope,true)));
         await embedDriveThumbs(all);
+        if(STATE.isRunning&&STATE.shouldStop)return;
         result=await downloadTextFileGM(buildGallery('Patreon – všichni autoři',all),'Patreon-gallery.html');
         if(!result.ok)throw new Error('Zápis centrální galerie selhal: '+(result.error||'neznámá chyba'));
     }
