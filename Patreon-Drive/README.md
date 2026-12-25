@@ -1,6 +1,20 @@
-# Patreon Downloader – přímý zápis na Google Disk (2.3.1+)
+# Patreon Downloader – přímý zápis na Google Disk (2.4.0)
 
 Volitelný režim bez ukládání souborů do Windows/Downloads. Původní lokální režim zůstává výchozí. Přenos probíhá z přihlášeného prohlížeče na Google Disk; není to serverové stahování na pozadí a karta Patreonu musí zůstat otevřená.
+
+## Aktualizace existující instalace na 2.4.0
+
+1. **Zastav downloader. Nic nemaž** (ani historii, ani koš na Disku).
+2. V existujícím Apps Script projektu si zazálohuj svou případnou konfiguraci `PDL_FOLDER_ID` a `PDL_WEB_APP_URL`. Nahraď celý [Code.gs](https://raw.githubusercontent.com/Kamdar-Wolf/Script/main/Patreon-Drive/Code.gs) novou verzí, zachovej vlastní hodnoty a ulož.
+3. **Nasadit → Spravovat nasazení → Upravit (tužka) → Verze: Nová verze → Nasadit.** Použij stejné nasazení, stejný účet a stejný přístup jako dosud. Není potřeba znovu spouštět setupPatreonDrive, protože by vygeneroval nový párovací klíč. Nový kód je nutný jen při změně párování.
+4. Aktualizuj [userscript](https://raw.githubusercontent.com/Kamdar-Wolf/Script/main/Patreon_downloader.user.js) na **2.4.0**, obnov Patreon a klikni **Otestovat připojení**. Downloader kontroluje revizi GAS; se starým nasazením nespustí přenos.
+5. Otevři autora a vyber jeho skutečnou archivní složku (např. `Rukis`, pokud ji tak používáš). Klikni **Kontrola a oprava archivu**. Soubory se nemažou: porovnají se cesty, velikosti a dostupné SHA-256, položky v koši se nepovažují za platné; u starších záznamů bez hashe se ověří existence a velikost, nikoli původ obsahu. Nejednoznačné názvy nebo chyba API kontrolu zastaví, nikoli označí všechny soubory za smazané.
+6. Pokud kontrola najde chybějící či neshodné položky, nastav **Doplnit chybějící** a spusť downloader na stránce výpisu autora. Nejde o obnovu z koše: chybějící soubory se znovu stahují pouze z dostupných příspěvků, k nimž máš přístup. Katalog uložený v cílové složce může doplnit ztracené záznamy pro aktuálního autora. Není-li katalog ani lokální historie, je nutné načíst příspěvky z Patreonu.
+7. Po zastavení či dokončení klikni **Online katalog příspěvků** přímo v downloaderu. Povol nové okno a ponech jeho původní kartu Patreonu otevřenou. Katalog ověří známé autory, načítá náhledy až při zobrazení a zobrazuje uložený text, komentáře a odkazy. Dvojice GAS + userscript si předává jednotlivé ověřené obrázky přes soukromé párování, nikoli zveřejněním souborů. Originál do 12 MB (JPEG, PNG, GIF, WebP) se načte v lightboxu; větší nebo nepodporované formáty a video/audio otevři kliknutím na odkaz na Disk. Změna sdílení není potřeba.
+
+**Důležité:** Náhled HTML přímo v aplikaci Google Disk není interaktivní galerie. Pro živou galerii použij výše uvedené tlačítko. Stažený cloudový `gallery.html` lze otevřít v prohlížeči; při automatickém ukládání neobsahuje objemná obrazová data, ruční „Uložit galerii nyní“ vloží omezený objem náhledů (max. 12 MB kódovaných dat). Cloudové samostatné HTML příspěvky nově obsahují text, komentáře a odkazy na ověřené soubory místo nefunkčních relativních cest. Lokální archiv používá dál relativní cesty. Kontrola lokálního archivu vyžaduje vybraný kořenový adresář; pouhé Downloads nelze bezpečně auditovat.
+
+Testy bez skutečného Disku: `node Patreon-Drive/tests/archive.test.cjs`. Pokrývají obnovu katalogu, dostupné/chybějící/změněné soubory, chyby auditů, syntaxi vloženého JS a omezení GAS na autorizovanou složku.
 
 ## Instalace krok za krokem (Windows / prohlížeč)
 
@@ -96,7 +110,7 @@ Pokud se objeví červená chyba, nepokračuj k párování. Použij tabulku ní
 
 ### 8. Připoj Patreon Downloader
 
-1. Otevři [instalační odkaz userscriptu](https://raw.githubusercontent.com/Kamdar-Wolf/Script/main/Patreon_downloader.user.js) a potvrď instalaci či aktualizaci ve správci userscriptů (verze 2.3.1 nebo novější).
+1. Otevři [instalační odkaz userscriptu](https://raw.githubusercontent.com/Kamdar-Wolf/Script/main/Patreon_downloader.user.js) a potvrď instalaci či aktualizaci ve správci userscriptů (verze 2.4.0).
 2. Otevři Patreon, přihlas se a obnov stránku klávesou F5.
 3. V panelu downloaderu vyber **Cíl archivace → Google Disk (online)**.
 4. Klikni na **Spárovat Google Disk (1 kód)**, vlož celý párovací řádek pomocí Ctrl+V a potvrď.
@@ -129,7 +143,7 @@ Pokud chyba trvá, pošli text chyby nebo snímek editoru bez párovacího klí�
 - Zápis pod stejným názvem aktualizuje stejný soubor. Při duplicitním názvu, dokumentu Google nebo zástupci se vypíše chyba místo přepsání nejednoznačné položky. Nedokončený zápis může dočasně zanechat nulový soubor, který se při dalším pokusu doplní.
 - Přenos na Google Drive API po 8 MiB částech, při výpadku ověření skutečného rozsahu přijatých bajtů a opakování. Po zavření stránky zůstanou dokončené soubory v historii, rozpracovaný soubor se případně přenese znovu.
 - Kontrola velikosti a SHA-256, pokud je kontrolní součet dostupný. U velkých souborů nad 256 MiB nebo při chybějícím SHA-256 se zapisuje a kontroluje velikost; Google může poskytnout vlastní hash pro pozdější kontroly.
-- Tlačítka **Otevřít složku na Disku** a **Online katalog příspěvků**. Online katalog otevře odkazy na soubory v Google Disku, využívá historii tohoto prohlížeče.
+- Tlačítka **Otevřít složku na Disku** a **Online katalog příspěvků**. Online katalog ověří soubory, načte obrázky přes soukromý GAS a zobrazí text, komentáře i odkazy.
 - Původní `gallery.html` a `Patreon-gallery.html` se uloží také na Disk. Google Disk však neslouží jako webhosting a neprovozuje offline galerii s relativními odkazy a JavaScriptem; pro její plnohodnotné offline prohlížení je třeba případně stáhnout složku jako celek. Online katalog nevyžaduje stahování dat na disk.
 - Při selhání cloudového přenosu se soubor automaticky **neukládá lokálně**. Neúspěšný příspěvek zůstává nedokončený.
 

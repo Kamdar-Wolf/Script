@@ -1,4 +1,4 @@
-// Kamdar-Wolf / Patreon Downloader – private Drive bridge v2.
+// Kamdar-Wolf / Patreon Downloader – private Drive bridge v2.4 (protocol PDL2 unchanged).
 // For a new installation no code edit is necessary. A folder in My Drive is created automatically.
 // Optional: enter an existing folder ID or its Google Drive URL, or change the default name.
 const PDL_FOLDER_ID = '';
@@ -95,7 +95,7 @@ function pdlErr_(code, message) {
   const error = new Error(message); error.pdlCode = code; return error;
 }
 function doGet() {
-  return pdlJson_({service:'Patreon Drive Bridge',version:2,configured:!!PropertiesService.getScriptProperties().getProperty('PDL_SECRET_HASH'),message:'Služba je dostupná. Párování proveď v Patreon Downloaderu.'});
+  return pdlJson_({service:'Patreon Drive Bridge',version:2,revision:'2.4.0',configured:!!PropertiesService.getScriptProperties().getProperty('PDL_SECRET_HASH'),message:'Služba je dostupná. Párování proveď v Patreon Downloaderu.'});
 }
 function doPost(e) {
   let lock;
@@ -113,11 +113,37 @@ function doPost(e) {
     if (req.action === 'ping') {
       const root = pdlGet_(id);
       if (root.trashed || root.mimeType !== PDL_FOLDER_MIME || !root.capabilities?.canAddChildren) throw pdlErr_('FOLDER','Složka není zapisovatelná.');
-      return pdlJson_({ok:true,version:1,bridgeVersion:2,rootId:id,rootName:root.name});
+      return pdlJson_({ok:true,version:1,bridgeVersion:2,revision:'2.4.0',rootId:id,rootName:root.name});
     }
     if (req.rootId !== id) throw pdlErr_('FOLDER','Cílová složka se změnila. Proveďte nové párování.');
-    if (!['stat','begin','thumbnail'].includes(req.action)) throw pdlErr_('BAD_REQUEST','Nepodporovaná akce.');
+    // Validate the root on every authenticated file operation, including reads.
+    const root=pdlGet_(id);
+    if(root.trashed || root.mimeType!==PDL_FOLDER_MIME) throw pdlErr_('FOLDER','Kořen archivu není dostupný.');
+    if(req.action==='audit'){
+      if(!Array.isArray(req.paths)||req.paths.length>40)throw pdlErr_('BAD_REQUEST','Neplatná dávka cest.');
+      const directories=new Map();
+      const results=req.paths.map(path=>{
+        try { const file=pdlAuditResolve_(id,pdlPath_(path),directories);return {path,file:pdlMetadata_(file)}; }
+        catch(e){return {path,error:e.pdlCode||'SERVER'};}
+      });
+      return pdlJson_({ok:true,results});
+    }
+    if (!['stat','begin','thumbnail','catalog','image'].includes(req.action)) throw pdlErr_('BAD_REQUEST','Nepodporovaná akce.');
     const parts = pdlPath_(req.path);
+    if(req.action==='catalog'||req.action==='image'){
+      const file=pdlResolve_(id,parts,false);
+      if(!file||file.trashed||!Number(file.size))return pdlJson_({ok:true,reason:'NOT_FOUND'});
+      if(req.action==='catalog'){
+        if(parts[parts.length-1]!=='catalog.json')throw pdlErr_('PATH','Povolen je pouze catalog.json.');
+        if(Number(file.size)>8000000)return pdlJson_({ok:true,reason:'TOO_LARGE'});
+        const raw=DriveApp.getFileById(file.id).getBlob().getDataAsString('UTF-8');
+        try{return pdlJson_({ok:true,catalog:JSON.parse(raw)});}catch(_){return pdlJson_({ok:true,reason:'INVALID_CATALOG'});}
+      }
+      if(Number(file.size)>12000000)return pdlJson_({ok:true,reason:'ORIGINAL_TOO_LARGE'});
+      const bytes=DriveApp.getFileById(file.id).getBlob().getBytes(),mime=pdlImageMime_(bytes);
+      if(!mime||bytes.length>12000000)return pdlJson_({ok:true,reason:'UNSUPPORTED_IMAGE'});
+      return pdlJson_({ok:true,image:'data:'+mime+';base64,'+Utilities.base64Encode(bytes),fileId:file.id});
+    }
     if (req.action === 'thumbnail') {
       const file = pdlResolve_(id,parts,false);
       if (!file || file.trashed) return pdlJson_({ok:true,thumbnail:null,reason:'NOT_FOUND'});
@@ -125,12 +151,12 @@ function doPost(e) {
       try { blob = DriveApp.getFileById(file.id).getThumbnail(); } catch (_) {}
       if (blob) {
         const bytes=blob.getBytes(), mime=pdlImageMime_(bytes);
-        if (mime && bytes.length<=2000000) return pdlJson_({ok:true,thumbnail:'data:'+mime+';base64,'+Utilities.base64Encode(bytes),source:'thumbnail'});
+        if (mime && bytes.length<=2000000) return pdlJson_({ok:true,thumbnail:'data:'+mime+';base64,'+Utilities.base64Encode(bytes),fileId:file.id,source:'thumbnail'});
       }
       if (Number(file.size||0)>4000000) return pdlJson_({ok:true,thumbnail:null,reason:'ORIGINAL_TOO_LARGE',mime:file.mimeType,size:file.size});
       const original=DriveApp.getFileById(file.id).getBlob().getBytes(), mime=pdlImageMime_(original);
       if (!mime || original.length>4000000) return pdlJson_({ok:true,thumbnail:null,reason:'UNSUPPORTED_IMAGE',mime:file.mimeType,size:file.size});
-      return pdlJson_({ok:true,thumbnail:'data:'+mime+';base64,'+Utilities.base64Encode(original),source:'original'});
+      return pdlJson_({ok:true,thumbnail:'data:'+mime+';base64,'+Utilities.base64Encode(original),fileId:file.id,source:'original'});
     }
     if (req.action === 'stat') {
       const file = pdlResolve_(id,parts,false);
@@ -210,7 +236,7 @@ function pdlResolve_(root,parts,create) {
   return item;
 }
 function pdlMetadata_(file) {
-  return file && {id:file.id,size:Number(file.size || 0),sha256:file.sha256Checksum||null};
+  return file && {id:file.id,mime:file.mimeType,size:Number(file.size || 0),sha256:file.sha256Checksum||null};
 }
 
 function pdlImageMime_(bytes) {
@@ -220,4 +246,28 @@ function pdlImageMime_(bytes) {
   if(b.slice(0,6).join(',')==='71,73,70,56,55,97'||b.slice(0,6).join(',')==='71,73,70,56,57,97')return 'image/gif';
   if(b.slice(0,4).join(',')==='82,73,70,70'&&b.slice(8,12).join(',')==='87,69,66,80')return 'image/webp';
   return null;
+}
+
+// Read only, scoped to the paired root. One directory listing per parent per batch.
+function pdlAuditResolve_(root,parts,cache){
+  let parent=root,item=null;
+  for(let i=0;i<parts.length;i++){
+    if(!cache.has(parent)){
+      const names=new Map(),q="'"+pdlEscapeQuery_(parent)+"' in parents and trashed = false";
+      let page='';
+      do{
+        const url=PDL_BASE+'?q='+encodeURIComponent(q)+'&fields='+encodeURIComponent('nextPageToken,files('+PDL_FIELDS+')')+'&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true'+(page?'&pageToken='+encodeURIComponent(page):'');
+        const result=pdlApi_(url,'get');
+        for(const f of result.files||[]){if(f.trashed)continue;names.set(f.name,names.has(f.name)?false:f);}
+        page=result.nextPageToken||'';
+      }while(page);
+      cache.set(parent,names);
+    }
+    item=cache.get(parent).get(parts[i]);
+    if(item===false)throw pdlErr_('DUPLICATE','Duplicitní název.');
+    if(!item)return null;
+    if(i<parts.length-1?item.mimeType!==PDL_FOLDER_MIME:item.mimeType.startsWith('application/vnd.google-apps.'))throw pdlErr_('TYPE','Konflikt typu souboru.');
+    parent=item.id;
+  }
+  return item;
 }
