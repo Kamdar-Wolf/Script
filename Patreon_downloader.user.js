@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Patreon Downloader & Offline Gallery
 // @namespace    https://patreon.com/
-// @version      2.4.1
+// @version      2.5.0
 // @description  Stahuje posty, plná rozlišení obrázků, přílohy a vytváří offline HTML galerii s moderním lightboxem ve stylu Patreonu.
 // @author       Kamdar
 // @match        https://www.patreon.com/*
@@ -18,7 +18,6 @@
 // @connect      script.googleusercontent.com
 // @connect      www.googleapis.com
 // @connect      upload.googleapis.com
-// @connect      *
 // @updateURL    https://raw.githubusercontent.com/Kamdar-Wolf/Script/main/Patreon_downloader.user.js
 // @downloadURL  https://raw.githubusercontent.com/Kamdar-Wolf/Script/main/Patreon_downloader.user.js
 // @run-at       document-idle
@@ -51,7 +50,7 @@
     };
 
     const SETTINGS_KEY = 'patreon_dl_settings';
-    const settings = Object.assign({
+    const DEFAULT_SETTINGS = Object.freeze({
         dlImages: true,
         dlAttachments: true,
         dlLinkedPages: true,
@@ -61,16 +60,76 @@
         delayBetweenPosts: 1.5,
         customFolder: '',
         mode: 'sync', keyword: '', tagFilter: '', dateFrom: '', dateTo: '', selectedIds: '',
-        storageTarget: 'local', layout: 'legacy', reorganize: false, retries: 2, dlAV: true, centralGallery: true, compactList: false, galleryEvery: 25
-    }, GM_getValue(SETTINGS_KEY, {}));
+        storageTarget: 'local', layout: 'legacy', reorganize: false, retries: 2, dlAV: true, centralGallery: true, compactList: false, galleryEvery: 25, order:'newest', dlComments:true, externalLinks:'ask', galleryPageSize:100
+    });
+    const settings=Object.assign({},DEFAULT_SETTINGS,GM_getValue(SETTINGS_KEY,{}));
+    let profileCreator='',legacyProfileOwner=GM_getValue('pdl_legacy_profile_owner','');
+    const PROFILE_PREFIX='pdl_profile_25:';
+    function normalizeSettings(value={}){
+        const result={...DEFAULT_SETTINGS};
+        for(const [key,def] of Object.entries(DEFAULT_SETTINGS))if(Object.hasOwn(value,key)&&typeof value[key]===typeof def)result[key]=value[key];
+        for(const [key,choices] of Object.entries({storageTarget:['local','drive'],mode:['sync','new','missing','updated','all','current','selected','failed'],layout:['legacy','post','year','flat'],order:['newest','oldest'],externalLinks:['ask','allow','off']}))if(!choices.includes(result[key]))result[key]=DEFAULT_SETTINGS[key];
+        result.retries=Math.min(4,Math.max(0,Math.floor(result.retries)||0));
+        result.delayBetweenPosts=Math.min(60,Math.max(.5,Number(result.delayBetweenPosts)||1.5));
+        result.galleryEvery=Math.min(100,Math.max(1,Math.floor(result.galleryEvery)||25));
+        result.galleryPageSize=Math.min(200,Math.max(30,Math.floor(result.galleryPageSize)||100));
+        return result;
+    }
+    function newProfileSettings(creator){
+        const stored=GM_getValue(PROFILE_PREFIX+creator,null);
+        if(stored)return normalizeSettings(stored);
+        if(!legacyProfileOwner){
+            legacyProfileOwner=creator;GM_setValue('pdl_legacy_profile_owner',creator);
+            return normalizeSettings(GM_getValue(SETTINGS_KEY,{}));
+        }
+        return normalizeSettings({...GM_getValue(SETTINGS_KEY,{}),customFolder:'',keyword:'',tagFilter:'',dateFrom:'',dateTo:'',selectedIds:'',mode:'sync'});
+    }
 
     // 2.0 – local archive, checkpoint and transfer layer. Never changes the old folder layout by default.
     const ARCHIVE_KEY = 'patreon_archive_v2';
     const MAX_HASH = 256 * 1024 * 1024;
     let archive = GM_getValue(ARCHIVE_KEY, { schema: 2, scopes: {} });
     if (!archive || archive.schema !== 2 || !archive.scopes) archive = { schema: 2, scopes: {} };
-    let rootHandle = null, rootNeedsPermission = false, rootRestoring = true, activeScope = null, activePost = null, activeRequest = null;
-    const run = { started: 0, bytes: 0, inflight: 0, known: 0, finished: 0, reused: 0, checked: 0, updated: 0, retries: 0, sizeUnknown: false };
+    let rootHandle=null,rootId='',rootNeedsPermission=false,rootRestoring=true,activeScope=null,activePost=null,activeRequest=null,activePostId='',activePriorRecord=null;
+    let runAbort=null,archiveRelease=null,archiveLockPending=false,externalApproved=null,nextNetworkAt=0;
+    const pendingFetches=new Set(),auditCache=new Map();
+    const SESSION_ID=globalThis.crypto?.randomUUID?.()||Date.now()+'-'+Math.random().toString(36).slice(2);
+    function freshArchive(){const value=GM_getValue(ARCHIVE_KEY,{schema:2,scopes:{}});return value?.schema===2&&value.scopes&&typeof value.scopes==='object'?value:{schema:2,scopes:{}};}
+    // Protect the complete archive from concurrent writers in another tab.
+    async function acquireArchiveLock(){
+        if(archiveRelease||archiveLockPending)throw new Error('Archiv již používá tato karta.');
+        if(!navigator.locks?.request)throw new Error('Pro bezpečný zápis archivu je nutná podpora Web Locks API. Použij aktuální Edge nebo Chrome.');
+        archiveLockPending=true;
+        try{
+            let release,got;
+            const held=new Promise(resolve=>{release=resolve;});
+            const ready=new Promise((resolve,reject)=>{
+                got=navigator.locks.request('patreon-downloader-archive-v2',{mode:'exclusive',ifAvailable:true},async lock=>{
+                    if(!lock){resolve(false);return;}
+                    resolve(true);await held;
+                });got.catch(reject);
+            });
+            if(!await ready)throw new Error('V jiné kartě už běží archivace nebo kontrola. Nejprve ji ukonči.');
+            archive=freshArchive();
+            archiveRelease=()=>{release();archiveRelease=null;};
+        }finally{archiveLockPending=false;}
+    }
+    function releaseArchiveLock(){archiveRelease?.();}
+    async function lockedArchive(fn){
+        let acquired=false;
+        try{await acquireArchiveLock();acquired=true;return await fn();}
+        catch(e){addLog(e.message,'error');}
+        finally{if(acquired)releaseArchiveLock();}
+    }
+    function stopError(){return Object.assign(new Error('Přerušeno uživatelem'),{code:'STOP'});}
+    function isAbort(e){return STATE.shouldStop||e?.code==='STOP'||runAbort?.signal.aborted;}
+    function redactLog(value){
+        return String(value??'').replace(/PDL2\|[^|\s]+\|[a-f0-9]{64}/gi,'[párovací kód skryt]').replace(/https?:\/\/[^\s<>"'|]+/gi,raw=>{
+            try{const u=new URL(raw);u.username='';u.password='';const secret=u.search||u.hash;u.search='';u.hash='';return u.href+(secret?' [parametry skryty]':'');}
+            catch{return '[URL skryta]';}
+        }).replace(/(?:PDL2\|[^\s]+\||\b(?:token|access_token|authorization|signature|upload_id|key)\s*[:=]\s*)[^\s,;]+/gi,'[citlivý údaj skryt]');
+    }
+    const run={started:0,transferStarted:0,bytes:0,inflight:0,known:0,finished:0,completed:0,skipped:0,failed:0,reused:0,checked:0,updated:0,retries:0,pausedAt:0,pausedMs:0,phase:'idle',sizeUnknown:false};
     // Google Drive: separate destination and credentials, never included in the exported backup.
     const DRIVE_PAIR_KEY='patreon_drive_pair_v1';
     const DRIVE_CHUNK=8*1024*1024;
@@ -94,14 +153,15 @@
     function validDrivePair(p){return !!(p&&validDriveEndpoint(p.endpoint)&&/^[a-f0-9]{64}$/i.test(p.token||'')&&validDriveId(p.rootId));}
     if(!validDrivePair(drivePair))drivePair=null;
     if(!['local','drive'].includes(settings.storageTarget))settings.storageTarget='local';
-    function archiveTarget(){return driveEnabled()?'drive:'+(drivePair?.rootId||'unpaired'):'local';}
+    function archiveTarget(){return driveEnabled()?'drive:'+(drivePair?.rootId||'unpaired'):'local:'+(rootId||'unselected');}
     function driveSessionURL(raw){
         try{
             const u=new URL(raw);
             return ['https://www.googleapis.com','https://upload.googleapis.com'].includes(u.origin)&&!u.username&&!u.password&&/^\/upload\/drive\/v3\/files(?:\/[\w-]+)?$/.test(u.pathname)&&u.searchParams.get('upload_id')?u.href:null;
         }catch{return null;}
     }
-    function driveRequest(options,track=true){
+    async function driveRequest(options,track=true){
+        if(STATE.isRunning&&!STATE.shouldStop)await networkGate();
         // No cookies; authentication is the private pairing key or temporary upload session.
         return new Promise((resolve,reject)=>{
             let done=false;
@@ -137,10 +197,11 @@
             let redirect;try{const u=new URL(raw);if(u.origin==='https://script.googleusercontent.com'&&!u.username&&!u.password)redirect=u.href;}catch{}
             if(redirect)r=await driveRequest({method:'GET',url:redirect},track);
         }
-        if(r.status<200||r.status>=300)throw new Error(driveResponseError(r));
+        if(r.status===429)throw httpFailure(429,r.responseHeaders);if(r.status<200||r.status>=300)throw new Error(driveResponseError(r));
         let data;
         try{data=JSON.parse(r.responseText||r.response);}catch{throw new Error(driveResponseError(r));}
         if(!data?.ok){
+            if(data?.code==='API_QUOTA')throw statusError('RATE','Google Disk omezil požadavky nebo je vyčerpaná kvóta. Zkus později.',429);
             const messages={NOT_SETUP:'Aplikace ještě není inicializovaná. Spusť setupPatreonDrive v editoru.',AUTH:'Neplatný nebo zrušený párovací kód. Spusť setupPatreonDrive a zkopíruj nejnovější celý řádek PDL2.',FOLDER:'Složka není dostupná nebo se změnila. Proveď nové párování.',DUPLICATE:'Duplicitní název na Disku; vyřeš konflikt ručně.',TYPE:'Konflikt názvu se složkou nebo dokumentem Google.',BUSY:'Disk je právě zaneprázdněný.',PATH:'Neplatná cesta.',SIZE:'Neplatná velikost.',BAD_REQUEST:'Neplatný požadavek.',API_DISABLED:'Drive API není povoleno. V Apps Script u Služby klikni + a přidej Drive API v3.',API_AUTH:'Chybí oprávnění k Disku. Spusť setupPatreonDrive, autorizuj Google účet a nasad novou verzi.',API_NOTFOUND:'Cílová složka nebo soubor není dostupný.',API_QUOTA:'Vyčerpána kvóta nebo limit Google Disku.',API:'Chyba Google Drive API / kvóta / oprávnění. Spusť setupPatreonDrive a zkontroluj protokol.',SERVER:'Chyba Apps Scriptu. Ověř poslední spuštění v editoru.'};
             throw new Error('Google Disk: '+(messages[data?.code]||'Párování nebo požadavek selhal. Zkontroluj, zda je nasazena správná verze.'));
         }
@@ -203,7 +264,8 @@
     }
     async function checkDrive(path,expected={}){
         if(!validPath(path))throw new Error('Neplatná cesta na Google Disku.');
-        const data=await driveCall('stat',{path});
+        const cached=auditCache.get(path);
+        const data=cached?{file:cached}:await driveCall('stat',{path});
         const f=data.file;
         if(!f||!validDriveId(f.id)||!Number.isSafeInteger(f.size)||f.size<=0||(expected.size!=null&&expected.size!==f.size))return null;
         const sha256=typeof f.sha256==='string'&&/^[a-f0-9]{64}$/i.test(f.sha256)?f.sha256.toLowerCase():null;
@@ -213,7 +275,7 @@
     }
     function driveOffset(response,size){
         if(response.status===200||response.status===201)return size;
-        if(response.status!==308)throw new Error('Google Disk: upload HTTP '+response.status);
+        if(response.status!==308)throw httpFailure(response.status,response.responseHeaders);
         const match=(response.responseHeaders||'').match(/^range:\s*bytes=0-(\d+)\s*$/im);
         if(!match)return 0;
         const offset=Number(match[1])+1;
@@ -239,10 +301,10 @@
                     let response;
                     try{
                         response=await driveRequest({method:'PUT',url:session,headers:{'Content-Type':mime,'Content-Range':'bytes '+offset+'-'+(end-1)+'/'+blob.size},data:chunk});
-                        if(![200,201,308].includes(response.status))throw new Error('Google Disk: upload HTTP '+response.status);
+                        if(![200,201,308].includes(response.status))throw httpFailure(response.status,response.responseHeaders);
                     }catch(error){
                         if((!allowStopped&&STATE.shouldStop)||failed++>=settings.retries)throw error;
-                        run.retries++;await sleep(1000*2**(failed-1));
+                        await retryWait(error,failed-1);
                         // Do not guess whether the last chunk arrived.
                         response=await driveRequest({method:'PUT',url:session,headers:{'Content-Range':'bytes */'+blob.size},data:''});
                     }
@@ -253,6 +315,7 @@
                     offset=next;run.inflight=offset;downloadMetrics();
                 }
                 // Compare actual Drive metadata, and do not mark a placeholder or incomplete file as saved.
+                auditCache.delete(path);
                 const checked=await checkDrive(path,expected);
                 if(!checked||checked.driveId!==init.fileId)throw new Error('Google Disk: kontrola velikosti nebo kontrolního součtu selhala.');
                 run.bytes+=blob.size;return checked;
@@ -261,23 +324,73 @@
                 if((STATE.shouldStop&&!allowStopped)||attempt===settings.retries)throw e;
                 // The last PUT may have completed even though its response was lost.
                 if(expected.sha256){
-                    try{const checked=await checkDrive(path,expected);if(checked?.verified==='drive-sha256'){run.bytes+=blob.size;return checked;}}catch{}
+                    try{auditCache.delete(path);const checked=await checkDrive(path,expected);if(checked?.verified==='drive-sha256'){run.bytes+=blob.size;return checked;}}catch{}
                 }
-                run.retries++;await sleep(1000*2**attempt);
+                if(e.code==='RATE'&&!e.retryAfter)throw e;await retryWait(e,attempt);
             }finally{run.inflight=0;downloadMetrics();}
         }
         throw last||new Error('Google Disk: uložení selhalo.');
     }
-    function persistArchive() { GM_setValue(ARCHIVE_KEY, archive); }
+    function persistArchive(){GM_setValue(ARCHIVE_KEY,archive);}
+    const LEGACY_ROOT_KEY='pdl_legacy_root_25';
+    function isLocalTarget(target){return target==='local'||String(target).startsWith('local:');}
+    function initScope(scope){
+        scope.posts ||= {};scope.pending=Array.isArray(scope.pending)?scope.pending:[];
+        scope.failures ||= {};scope.discovery ||= {complete:false};scope.catalogDirty=!!scope.catalogDirty;return scope;
+    }
+    function makePending(post){
+        const parsed=postURL(post?.url||('https://www.patreon.com/posts/'+String(post?.id||'')));
+        if(!parsed||parsed.id!==String(post?.id))return null;
+        return {...parsed,title:String(post.title||''),publishedAt:normalizedDate(post.publishedAt||post.dateIso||post.date),date:String(post.date||'')};
+    }
+    function mergePending(a=[],b=[]){
+        const map=new Map();
+        for(const item of [...a,...b]){
+            const p=makePending(item);if(!p)continue;
+            const old=map.get(p.id);
+            map.set(p.id,{...old,...p,title:p.title||old?.title||'',publishedAt:p.publishedAt||old?.publishedAt||'',date:p.date||old?.date||''});
+        }
+        return [...map.values()];
+    }
+    function currentCoverage(){return {images:settings.dlImages,attachments:settings.dlAttachments,linkedPages:settings.dlLinkedPages,av:settings.dlAV,html:settings.dlPostsHtml,comments:settings.dlComments};}
+    function completeForSettings(entry){
+        const requested=currentCoverage();
+        const wantsExternal=settings.externalLinks!=='off'&&['images','attachments','linkedPages','av'].some(k=>requested[k]);
+        return !!entry?.complete&&(!wantsExternal||entry.coverage?.externalPolicy==='allow')&&Object.entries(requested).every(([k,v])=>!v||entry.coverage?.[k]===true);
+    }
+    function safePostFailure(scope,post,key,kind,error,status='retryable',name='',path='',persist=true){
+        if(!scope||!post?.id)return;
+        initScope(scope);const id=String(post.id),fid=id+'|'+String(key),old=scope.failures[fid];
+        scope.failures[fid]={postId:id,url:postURL(post.url||'https://www.patreon.com/posts/'+id)?.url,title:String(post.title||''),key:String(key),kind,status,name:String(name||''),path:validPath(path)?path:'',error:redactLog(error?.message||error),httpStatus:Number(error?.status)||null,attempts:(old?.attempts||0)+1,at:new Date().toISOString()};
+        scope.catalogDirty=true;if(persist)persistArchive();
+    }
+    function clearPostFailure(scope,id,key){if(scope?.failures)delete scope.failures[String(id)+'|'+String(key)];}
+    function clearResolvedFailures(scope,id,keys){
+        for(const [k,f] of Object.entries(scope.failures||{}))if(f.postId===String(id)&&(f.key==='detail'||keys.has(f.key)))delete scope.failures[k];
+    }
+    function statusError(status,message,httpStatus){return Object.assign(new Error(message),{code:status,status:httpStatus});}
+    function classifyError(e){
+        if(isAbort(e))return 'stopped';
+        if(e?.code==='LOCKED')return 'locked';
+        if(e?.code==='UNAVAILABLE'||e?.status===404||e?.status===410)return 'unavailable';
+        if(e?.code==='AUTH'||e?.status===401||e?.status===403)return 'auth';
+        if(e?.code==='RATE'||e?.status===429)return 'rate_limited';
+        return 'retryable';
+    }
     function validPath(path) {
         return typeof path === 'string' && path.length > 0 && !/^[\\/]|[\\:\x00-\x1f]/.test(path)
             && path.split('/').every(p => p && p !== '.' && p !== '..');
     }
     function safeFolder(raw) { if(String(raw||'').split(/[\\/]/).some(s=>s==='.'||s==='..')||/^[\\/]|^[A-Za-z]:/.test(String(raw||'')))return ''; return String(raw || '').replace(/\\/g,'/').replace(/\/+$/,'').split('/').filter(Boolean).map(sanitizeFileName).join('/'); }
     function scopeFor(creator, folder, target=archiveTarget()) {
-        const key = target==='local'?creator+'|'+folder:target+'|'+creator+'|'+folder;
-        if (!Object.hasOwn(archive.scopes,key)) archive.scopes[key] = {creator,folder,target,posts:{},pending:[]};
-        return archive.scopes[key];
+        const key=target==='local'?creator+'|'+folder:target+'|'+creator+'|'+folder;
+        if(!Object.hasOwn(archive.scopes,key)){
+            const legacy=archive.scopes[creator+'|'+folder];
+            const mayAdopt=isLocalTarget(target)&&target!=='local'&&rootId&&GM_getValue(LEGACY_ROOT_KEY,'')===rootId&&legacy&&isLocalTarget(legacy.target||'local');
+            archive.scopes[key]=mayAdopt?{...JSON.parse(JSON.stringify(legacy)),target,creator,folder}:{creator,folder,target,posts:{},pending:[]};
+            if(mayAdopt)for(const p of Object.values(archive.scopes[key].posts||{}))p.complete=false;
+        }
+        return initScope(archive.scopes[key]);
     }
     function migrateCatalog(scope, catalog) {
         for (const p of catalog) {
@@ -287,30 +400,124 @@
         }
     }
 
-    async function readScopeCatalog(scope){
-        const path=scope.folder+'/catalog.json';
-        let data;
+    const catalogPrevious=new Map();
+    function scopeKey(scope){return scope.target+'|'+scope.creator+'|'+scope.folder;}
+    async function readCatalogObject(path){
         if(driveEnabled()){
-            const reply=await driveCall('catalog',{path});data=reply.catalog;
-            if(!data&&reply.reason!=='NOT_FOUND')throw new Error('Katalog na Disku nelze načíst: '+reply.reason);
-        }else if(rootHandle){
-            try{const file=await (await fileHandle(path)).getFile();if(file.size>8000000)throw new Error('Katalog je příliš velký.');data=JSON.parse(await file.text());}
-            catch(e){if(e.name!=='NotFoundError')throw e;}
+            const reply=await driveCall('catalog',{path});if(reply.catalog)return reply.catalog;
+            if(reply.reason==='NOT_FOUND')return null;
+            throw new Error('Katalog: '+(reply.reason||'neplatná odpověď'));
         }
-        if(!data)return;
-        const saved=data.scope;
-        if(data.schema!==2||!saved||saved.creator!==scope.creator||saved.folder!==scope.folder||(saved.target||'local')!==(scope.target||'local')||!saved.posts||typeof saved.posts!=='object')throw new Error('Katalog neodpovídá zvolenému autorovi, složce nebo úložišti.');
-        let imported=0;
-        for(const [id,p] of Object.entries(saved.posts)){
-            if(!/^\d+$/.test(id)||!p||!p.record||String(p.record.id)!==id||!p.files||typeof p.files!=='object'||!Array.isArray(p.record.images)||!Array.isArray(p.record.attachments))continue;
-            if(!Object.hasOwn(scope.posts,id)){scope.posts[id]={...p,complete:false,files:Object.fromEntries(Object.entries(p.files).filter(([k,f])=>k!=='__proto__'&&f&&validPath(f.path)))};imported++;}
+        try{
+            const file=await (await fileHandle(path)).getFile();
+            if(file.size>32000000)throw new Error('Katalog překračuje 32 MB; obnov ze zálohy nebo vytvoř nový po kontrole.');
+            return JSON.parse(await file.text());
+        }catch(e){if(e.name==='NotFoundError')return null;throw e;}
+    }
+    function compatibleCatalog(saved,scope){
+        return saved?.creator===scope.creator&&saved?.folder===scope.folder&&
+            ((saved.target||'local')===scope.target||(isLocalTarget(saved.target||'local')&&isLocalTarget(scope.target)))&&
+            saved.posts&&typeof saved.posts==='object'&&!Array.isArray(saved.posts);
+    }
+    async function decodeCatalog(data,scope){
+        if(!data)return null;
+        if(data.schema===2&&data.scope&&compatibleCatalog(data.scope,scope))return data.scope;
+        if(data.schema!==2||data.format!=='pdl-catalog-parts'||data.creator!==scope.creator||data.folder!==scope.folder||!Array.isArray(data.parts)||data.parts.length>1000||!data.parts.length)throw new Error('Neplatná struktura katalogu.');
+        const chunks=[];
+        for(let i=0;i<data.parts.length;i++){
+            const item=data.parts[i];
+            if(typeof item!=='string'||!/^_pdl-catalog\/gen-[a-z0-9-]+\/part-\d+\/catalog\.json$/i.test(item))throw new Error('Neplatná cesta části katalogu.');
+            const part=await readCatalogObject(scope.folder+'/'+item);
+            if(part?.schema!==2||part.index!==i||typeof part.chunk!=='string')throw new Error('Neúplná část katalogu '+i);
+            chunks.push(part.chunk);
         }
-        if(imported){persistArchive();addLog('Z katalogu úložiště obnoveno '+imported+' příspěvků.','success');}
+        const raw=chunks.join('');
+        if(data.sha256&&await hashBlob(new Blob([raw]))!==data.sha256)throw new Error('Nesouhlasí kontrolní součet katalogu.');
+        const decoded=JSON.parse(raw);
+        if(!compatibleCatalog(decoded.scope,scope))throw new Error('Katalog patří jinému autorovi nebo úložišti.');
+        return decoded.scope;
+    }
+    function mergeCatalog(scope,saved){
+        let merged=0;
+        for(const [id,p] of Object.entries(saved.posts||{})){
+            if(!/^\d+$/.test(id)||!p||typeof p.files!=='object'||!p.files)continue;
+            if(p.record&&(String(p.record.id)!==id||!Array.isArray(p.record.images)||!Array.isArray(p.record.attachments)))continue;
+            const safeFiles=Object.fromEntries(Object.entries(p.files).filter(([k,f])=>k!=='__proto__'&&f&&validPath(f.path)));
+            const old=scope.posts[id];
+            if(!old){scope.posts[id]={...p,complete:false,files:safeFiles};merged++;}
+            else {
+                const newer=String(p.updatedAt||'')>String(old.updatedAt||'');
+                const preferred=newer?p:old;
+                scope.posts[id]={...p,...old,...preferred,files:newer?{...old.files,...safeFiles}:{...safeFiles,...old.files}};
+                if(newer)scope.posts[id].complete=false;
+            }
+        }
+        scope.pending=mergePending((Array.isArray(saved.pending)?saved.pending:[]).filter(p=>{const current=scope.posts[p.id],old=saved.posts?.[p.id];return !(current?.complete&&String(current.updatedAt||'')>String(old?.updatedAt||''));}),scope.pending);
+        for(const f of Object.values(saved.failures||{})){
+            if(!f||!/^\d+$/.test(String(f.postId))||typeof f.key!=='string')continue;
+            const k=f.postId+'|'+f.key;
+            if(scope.posts[f.postId]?.complete&&String(scope.posts[f.postId].updatedAt||'')>String(f.at||''))continue;
+            if(!scope.failures[k]||String(f.at||'')>String(scope.failures[k].at||''))scope.failures[k]={...f,error:redactLog(f.error)};
+        }
+        return merged;
+    }
+    async function readScopeCatalog(scope){
+        const primary=scope.folder+'/catalog.json',backup=scope.folder+'/_pdl-catalog/backup/catalog.json';
+        let data,saved,primaryError=null,fromBackup=false;
+        try{data=await readCatalogObject(primary);saved=await decodeCatalog(data,scope);}catch(e){primaryError=e;addLog('Hlavní katalog nelze číst: '+e.message,'warn');}
+        if(primaryError||!saved){
+            try{const b=await readCatalogObject(backup);const bs=await decodeCatalog(b,scope);if(bs){data=b;saved=bs;fromBackup=true;addLog('Katalog obnoven z poslední ověřené zálohy.','warn');}}
+            catch(e){addLog('Záložní katalog: '+e.message,'warn');}
+        }
+        if(primaryError&&!saved){
+            // Do not silently overwrite an unreadable catalog.
+            if(!Object.keys(scope.posts).length||!confirm('Hlavní katalog je poškozený a záloha není dostupná. Obnovit jej z evidence tohoto prohlížeče? Původní data nebudou automaticky smazána.'))throw new Error('Katalog není čitelný. Ponechán beze změny; obnov zálohu JSON nebo zvol jinou složku.');
+            if(!driveEnabled()){
+                const bad=await (await fileHandle(primary)).getFile();
+                const recovery=scope.folder+'/_pdl-catalog/corrupt-'+Date.now()+'.json';
+                await writeDisk(recovery,bad);
+                addLog('Poškozený katalog zachován: '+recovery,'warn');
+            }else{
+                // GAS 2.4.0 cannot read corrupt raw bytes. Preserve the existing catalog rather than overwrite it.
+                throw new Error('Poškozený katalog na Google Disku ručně přejmenuj (např. catalog-corrupt.json) a spusť znovu. Nic jsem nepřepsal.');
+            }
+        }
+        if(!saved)return;
+        catalogPrevious.set(scopeKey(scope),data);
+        const count=mergeCatalog(scope,saved);
+        if(fromBackup)scope.catalogDirty=true;
+        if(count||fromBackup){persistArchive();addLog('Z katalogu obnoveno '+count+' příspěvků, fronta sloučena.','success');}
+    }
+    async function saveCatalogCheckpoint(scope,force=false,allowStopped=false){
+        if(!scope||!scope.catalogDirty&&!force)return true;
+        if(STATE.isRunning&&STATE.shouldStop&&!allowStopped)return false;
+        const key=scopeKey(scope),raw=JSON.stringify({schema:2,creator:scope.creator,scope});
+        let data=JSON.parse(raw);
+        if(new Blob([raw]).size>6500000){
+            const generation='gen-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,8),parts=[];
+            let index=0;
+            for(let pos=0;pos<raw.length;pos+=1000000){
+                if(STATE.isRunning&&STATE.shouldStop&&!allowStopped)return false;
+                const rel='_pdl-catalog/'+generation+'/part-'+index+'/catalog.json';
+                const result=await saveArchiveText(JSON.stringify({schema:2,index,chunk:raw.slice(pos,pos+1000000)}),scope.folder+'/'+rel,'application/json',allowStopped);
+                if(!result.ok)throw new Error('Zápis části katalogu: '+result.error);
+                parts.push(rel);index++;
+            }
+            data={schema:2,format:'pdl-catalog-parts',creator:scope.creator,folder:scope.folder,parts,sha256:await hashBlob(new Blob([raw]))};
+        }
+        const previous=catalogPrevious.get(key);
+        if(previous){
+            const b=await saveArchiveText(JSON.stringify(previous),scope.folder+'/_pdl-catalog/backup/catalog.json','application/json',allowStopped);
+            if(!b.ok)throw new Error('Záložní katalog nebyl bezpečně uložen: '+b.error);
+        }
+        const result=await saveArchiveText(JSON.stringify(data),scope.folder+'/catalog.json','application/json',allowStopped);
+        if(!result.ok)throw new Error('Katalog nebyl uložen: '+result.error);
+        catalogPrevious.set(key,data);scope.catalogDirty=false;persistArchive();return true;
     }
     function scopeReferences(scope){
         const refs=new Map();
         for(const [id,post] of Object.entries(scope.posts)){
-            if(!/^\d+$/.test(id)||!post||!post.record)continue;
+            if(!/^\d+$/.test(id)||!post)continue;
             post.files ||= {};
             const add=(path,key,kind,record)=>{
                 if(!validPath(path))return;
@@ -320,7 +527,7 @@
             };
             const oldEntries=Object.entries(post.files).filter(([,f])=>f&&validPath(f.path));
             for(const [key,f] of oldEntries)add(f.path,key,'file',f.record);
-            const record=post.record;
+            const record=post.record||{};
             for(const f of [...(record.images||[]),...(record.attachments||[])]){
                 if(!f||!validPath(f.relativePath))continue;
                 const found=oldEntries.find(([,e])=>e.path===f.relativePath);
@@ -330,8 +537,8 @@
         }
         return refs;
     }
-    async function auditScope(scope){
-        embeddedThumbCache.clear();
+    async function auditScope(scope,{deep=false}={}){
+        embeddedThumbCache.clear();auditCache.clear();
         const refs=scopeReferences(scope),paths=[...refs.keys()], results=new Map();
         if(driveEnabled()){
             // Keep each request below the GAS body limit, even with long paths.
@@ -355,24 +562,25 @@
             if(await rootHandle.queryPermission({mode:'readwrite'})!=='granted')throw new Error('Obnov oprávnění ke kořenovému adresáři.');
             for(const path of paths){
                 if(STATE.isRunning&&STATE.shouldStop)return null;
-                try{const f=await (await fileHandle(path)).getFile();results.set(path,{size:f.size,sha256:await hashBlob(f)});}
+                try{const f=await (await fileHandle(path)).getFile();const prior=refs.get(path)?.map(r=>r.post.files[r.key]).find(x=>x?.sha256&&x.size===f.size&&x.lastModified===f.lastModified);results.set(path,{size:f.size,lastModified:f.lastModified,sha256:!deep&&prior?prior.sha256:await hashBlob(f),verified:!deep&&prior?'mtime-size':'sha256'});}
                 catch(e){if(e.name==='NotFoundError')results.set(path,null);else throw e;}
             }
         }
         if(STATE.isRunning&&STATE.shouldStop)return null;
         let missing=0,damaged=0,ok=0;const affected=new Set();
         for(const [path,items] of refs){
-            const f=results.get(path);let status='ok';
+            const f=results.get(path);auditCache.set(path,f);let status='ok';
             if(!f||!Number.isSafeInteger(f.size)||f.size<=0||(driveEnabled()&&!validDriveId(f.id)))status='missing';
             for(const r of items){
                 const prior=r.post.files[r.key]||{};
                 const expected=prior.size!=null&&prior.size!==f?.size||prior.sha256&&(!f?.sha256||prior.sha256.toLowerCase()!==f.sha256.toLowerCase());
                 const good=status!=='missing'&&!expected;
                 if(good){
-                    r.post.files[r.key]={...prior,path:r.path,record:prior.record||r.record,done:true,size:f.size,sha256:f.sha256||null,verified:driveEnabled()?'drive-audit':'local-audit',integrity:'ok',...(driveEnabled()?{driveId:f.id}:{})};
+                    const fid=r.id+'|'+r.key;if(scope.failures[fid]?.kind==='audit')delete scope.failures[fid];
+                    r.post.files[r.key]={...prior,path:r.path,record:prior.record||r.record,done:true,size:f.size,lastModified:f.lastModified??null,sha256:f.sha256||null,verified:driveEnabled()?'drive-audit':f.verified||'local-audit',integrity:'ok',...(driveEnabled()?{driveId:f.id}:{})};
                 }else{
                     const entry={...prior,path:r.path,record:prior.record||r.record,done:false,integrity:status==='missing'?'missing':'mismatch'};delete entry.driveId;
-                    r.post.files[r.key]=entry;r.post.complete=false;affected.add(r.id);
+                    r.post.files[r.key]=entry;if(!prior.archived){r.post.complete=false;r.post.status='partial';affected.add(r.id);const rec=r.post.record||{};safePostFailure(scope,{id:r.id,url:rec.url,title:rec.title},r.key,'audit',new Error('Kontrola archivu: '+entry.integrity),'retryable',path.split('/').pop(),r.path,false);}
                     if(status!=='missing')status='mismatch';
                     addLog('Archiv: '+entry.integrity+' – '+path,'warn');
                 }
@@ -380,8 +588,8 @@
             if(status==='missing')missing++;else if(status==='mismatch')damaged++;else ok++;
         }
         const pending=new Map((scope.pending||[]).filter(p=>p&&/^\d+$/.test(p.id)).map(p=>[p.id,p]));
-        for(const id of affected){const p=scope.posts[id].record;pending.set(id,{id,url:postURL(p.url)?.id===id?postURL(p.url).url:'https://www.patreon.com/posts/'+id,title:String(p.title||'')});}
-        scope.pending=[...pending.values()];
+        for(const id of affected){const p=scope.posts[id].record||{};pending.set(id,{id,url:postURL(p.url)?.id===id?postURL(p.url).url:'https://www.patreon.com/posts/'+id,title:String(p.title||''),publishedAt:p.publishedAt||p.dateIso||''});}
+        scope.pending=[...pending.values()];scope.catalogDirty=true;
         persistArchive();
         const summary='Kontrola: '+ok+' v pořádku, '+missing+' chybí, '+damaged+' nesouhlasí; k doplnění '+affected.size+' příspěvků.';
         addLog(summary,affected.size?'warn':'success');
@@ -396,15 +604,15 @@
             if(driveEnabled())await assertDriveReady();
             else await assertLocalReady();
             const scope=scopeFor(STATE.creatorName,STATE.baseFolder);
-            if(!driveEnabled())migrateCatalog(scope,GM_getValue('patreon_catalog_'+STATE.creatorName+'_'+STATE.baseFolder,[]));
+            if(!driveEnabled()&&GM_getValue(LEGACY_ROOT_KEY,'')===rootId)migrateCatalog(scope,GM_getValue('patreon_catalog_'+STATE.creatorName+'_'+STATE.baseFolder,[]));
             await readScopeCatalog(scope);
-            const result=await auditScope(scope);
+            const result=await auditScope(scope,{deep:true});
             if(result){updateHUDStatus(result.summary);addLog('Chybějící soubory doplníš režimem Doplnit chybějící → Spustit. Nic nebylo smazáno.','info');}
         }catch(e){addLog('Kontrola archivu: '+e.message,'error');}
         finally{destinationLock=false;}
     }
 
-    function checkpoint() { if (activeScope && activePost) persistArchive(); }
+    function checkpoint(){if(activeScope&&activePost){activePost.updatedAt=new Date().toISOString();activeScope.catalogDirty=true;persistArchive();}}
     function stableUrl(raw, postId) {
         const u = httpUrl(raw, 'https://www.patreon.com/');
         if (!u) return String(raw || '');
@@ -427,11 +635,11 @@
             req.onerror = () => reject(req.error);
         });
     }
-    async function storedHandle(value, write = false) {
+    async function storedHandle(value, write = false,key='root') {
         const db = await archiveDB();
         try { return await new Promise((resolve,reject) => {
             const tx = db.transaction('handles',write ? 'readwrite':'readonly');
-            const req = write ? tx.objectStore('handles').put(value,'root') : tx.objectStore('handles').get('root');
+            const req = write ? tx.objectStore('handles').put(value,key) : tx.objectStore('handles').get(key);
             tx.oncomplete = () => resolve(req.result);
             tx.onerror = () => reject(tx.error);
             tx.onabort = () => reject(tx.error);
@@ -466,8 +674,7 @@
         try{
             const chosen=await picker.call(window,{mode:'readwrite',id:'patreonArchive'});
             if(await chosen.queryPermission({mode:'readwrite'})!=='granted')throw new Error('Zápis do vybrané složky nebyl povolen.');
-            rootHandle=chosen;rootNeedsPermission=false;
-            try{await storedHandle(rootHandle,true);}catch{addLog('Prohlížeč nepovolil zapamatování složky; výběr platí pro tuto stránku.','warn');}
+            await rememberRoot(chosen);rootNeedsPermission=false;
             getCreatorInfo();displayRoot();
             addLog('Lokální kořen vybrán: '+rootHandle.name+'. Zvolená relativní cesta: '+STATE.baseFolder+'.','success');
             return true;
@@ -477,20 +684,35 @@
             return false;
         }finally{destinationLock=false;if(start&&!STATE.isRunning)start.disabled=false;}
     }
+    async function rememberRoot(handle,knownId='',legacyTrusted=false){
+        let roots=[];try{roots=await storedHandle(undefined,false,'roots25')||[];}catch{}
+        let id=knownId;
+        if(!id)for(const r of roots)try{if(await handle.isSameEntry(r.handle)){id=r.id;break;}}catch{}
+        if(!id)id=globalThis.crypto?.randomUUID?.()||SESSION_ID;
+        rootHandle=handle;rootId=id;
+        if(!GM_getValue(LEGACY_ROOT_KEY,'')){
+            const legacy=Object.values(freshArchive().scopes).some(x=>(x.target||'local')==='local');
+            if(!legacy||legacyTrusted||confirm('Je vybraná složka původním kořenem archivu verze 2.4.x? Jen v takovém případě převezmu starou evidenci a ověřím soubory.'))GM_setValue(LEGACY_ROOT_KEY,id);
+        }
+        try{
+            roots=roots.filter(r=>r.id!==id);roots.push({id,handle});
+            await storedHandle(roots,true,'roots25');await storedHandle({id,handle},true);
+        }catch{addLog('Prohlížeč nepovolil trvalé zapamatování kořene; výběr platí pro tuto stránku.','warn');}
+    }
     async function restoreRoot(){
         try{
-            const root=await storedHandle();
+            const stored=await storedHandle(),root=stored?.handle||stored;
             if(root&&!STATE.isRunning){
-                if(await root.queryPermission({mode:'readwrite'})==='granted'){rootHandle=root;rootNeedsPermission=false;}
-                else{rootHandle=null;rootNeedsPermission=true;}
+                if(await root.queryPermission({mode:'readwrite'})==='granted'){await rememberRoot(root,stored?.id||'',!stored?.id);rootNeedsPermission=false;}
+                else{rootHandle=null;rootId='';rootNeedsPermission=true;}
             }
-        }catch(e){if(rootNeedsPermission)rootHandle=null;}
+        }catch(e){rootHandle=null;rootId='';}
         finally{rootRestoring=false;displayRoot();}
     }
     async function assertLocalReady(createFolder=''){
         if(!rootHandle||rootRestoring)throw new Error('Lokální archivace vyžaduje zvolit kořenový adresář. Klikni na „Vybrat kořenový adresář“ a povol zápis.');
         if(await rootHandle.queryPermission({mode:'readwrite'})!=='granted'){
-            rootHandle=null;rootNeedsPermission=true;displayRoot();
+            rootHandle=null;rootId='';rootNeedsPermission=true;displayRoot();
             throw new Error('Oprávnění k lokální složce vypršelo. Znovu vyber kořenový adresář a povol zápis.');
         }
         if(createFolder)await directoryHandle(createFolder,true);
@@ -507,26 +729,52 @@
         const dir=parts.length?await directoryHandle(parts.join('/'),create):rootHandle;
         return dir.getFileHandle(name,{create});
     }
-    async function checkDisk(path, expected) {
-        try {
-            const file = await (await fileHandle(path)).getFile();
-            if (!file.size || (expected?.size != null && file.size !== expected.size)) return null;
-            const sha256 = await hashBlob(file);
-            if (expected?.sha256 && sha256 !== expected.sha256) return null;
+    async function checkDisk(path,expected={},deep=false){
+        try{
+            const file=await (await fileHandle(path)).getFile();
+            if(!file.size||(expected.size!=null&&file.size!==expected.size))return null;
+            const cache=auditCache.get(path);
+            const same=!deep&&expected.sha256&&expected.lastModified===file.lastModified&&expected.size===file.size;
+            const sha256=same?expected.sha256:(!deep&&cache?.size===file.size&&cache?.lastModified===file.lastModified&&cache.sha256?cache.sha256:await hashBlob(file));
+            if(expected.sha256&&sha256!==expected.sha256)return null;
             run.checked++;
-            return {size:file.size,sha256,verified:expected?.sha256 ? 'sha256' : expected?.size != null ? 'size':'baseline'};
-        } catch(e) { if(e.name === 'NotFoundError') return null; throw e; }
+            return {size:file.size,sha256,lastModified:file.lastModified,verified:same?'mtime-size':expected.sha256?'sha256':expected.size!=null?'size':'baseline'};
+        }catch(e){if(e.name==='NotFoundError')return null;throw e;}
     }
-    async function writeDisk(path, blob) {
-        const expected = {size:blob.size,sha256:await hashBlob(blob)};
-        if (!blob.size) throw new Error('Prázdný soubor');
-        const handle = await fileHandle(path,true);
-        const writer = await handle.createWritable();
-        try { await writer.write(blob); await writer.close(); }
-        catch(e) { try { await writer.abort(); } catch {} throw e; }
-        const checked = await checkDisk(path,expected);
-        if (!checked) throw new Error('Ověření zápisu selhalo');
-        return checked;
+    async function rawDiskWrite(handle,blob){
+        const writer=await handle.createWritable();
+        try{await writer.write(blob);await writer.close();}
+        catch(e){try{await writer.abort();}catch{}throw e;}
+    }
+    async function writeDisk(path,blob){
+        if(!blob.size)throw new Error('Prázdný soubor');
+        const expected={size:blob.size,sha256:await hashBlob(blob)};
+        const handle=await fileHandle(path,true);
+        const old=await handle.getFile();
+        let recovery=null,recoveryPath='';
+        if(old.size){
+            const priorHash=await hashBlob(old);
+            if(expected.sha256&&priorHash===expected.sha256&&old.size===blob.size)return {size:old.size,sha256:priorHash,lastModified:old.lastModified,verified:'sha256'};
+            // Keep a separate temporary recovery copy until the replacement has been verified.
+            const parent=path.split('/').slice(0,-1).join('/');
+            recoveryPath=(parent?parent+'/':'')+'_pdl-recovery/'+Date.now()+'-'+Math.random().toString(36).slice(2,8)+'-'+path.split('/').pop().slice(0,120);
+            recovery=await fileHandle(recoveryPath,true);await rawDiskWrite(recovery,old);
+            const backup=await recovery.getFile();
+            if(backup.size!==old.size||priorHash&&await hashBlob(backup)!==priorHash)throw new Error('Ochranná kopie nesouhlasí; původní soubor nebyl přepsán.');
+        }
+        try{
+            await rawDiskWrite(handle,blob);auditCache.delete(path);
+            const checked=await checkDisk(path,expected,true);
+            if(!checked)throw new Error('Ověření zápisu selhalo');
+            if(recovery){try{const parts=recoveryPath.split('/'),name=parts.pop();await (await directoryHandle(parts.join('/'))).removeEntry(name);}catch{addLog('Ochranná kopie zůstala v '+recoveryPath,'info');}}
+            return checked;
+        }catch(e){
+            if(recovery){
+                try{await rawDiskWrite(handle,await recovery.getFile());auditCache.delete(path);addLog('Původní soubor obnoven; ochranná kopie: '+recoveryPath,'warn');}
+                catch(restore){addLog('Obnov soubor z '+recoveryPath+': '+restore.message,'error');}
+            }
+            throw e;
+        }
     }
     function choosePath(kind, fileName, postId, date, oldPath) {
         if (!settings.reorganize && validPath(oldPath)) return oldPath;
@@ -543,7 +791,7 @@
     function priorFile(key, candidates, kind) {
         const existing = activePost?.files?.[key];
         if (existing && validPath(existing.path)) return existing;
-        const record = activePost?.record;
+        const record=activePriorRecord||activePost?.record;
         const arr = kind==='images' ? record?.images : record?.attachments;
         const old = arr?.find(x=>candidates.includes(stableUrl(x.origUrl || x.url,record.id)));
         if(!old||!validPath(old.relativePath))return null;
@@ -561,8 +809,8 @@
             if(!info)return null;
         }
         run.reused++;
-        const r = {...prior,...info,done:true,integrity:'ok'};
-        if (activePost) {for(const k of Object.keys(activePost.files))if(k!==key&&activePost.files[k].path===r.path)delete activePost.files[k];activePost.files[key]=r;checkpoint();}
+        const r={...prior,...info,done:true,integrity:'ok',archived:false};
+        if(activePost){for(const k of Object.keys(activePost.files))if(k!==key&&activePost.files[k].path===r.path)delete activePost.files[k];activePost.files[key]=r;clearPostFailure(activeScope,activePostId,key);checkpoint();}
         updateHUDStats();
         return r;
     }
@@ -571,20 +819,29 @@
         if(!validPath(path))return {ok:false,error:'Neplatná relativní cesta: '+path,permanent:true};
         if(!allowStopped&&STATE.isRunning&&!await canContinue())return {ok:false,error:'Přerušeno',permanent:true};
         if(driveEnabled()){
-            const result=await writeDrive(path,blob,allowStopped);
-            return {ok:true,...result};
+            // A failed resumable upload must not replace a verified media file. New differing media gets a new sibling path.
+            let actualPath=path;
+            const fixed=allowStopped||/\/(?:catalog|gallery)\.json$|(?:^|\/)gallery\.html$|^Patreon-gallery\.html$/.test(path);
+            if(!fixed){
+                const prior=await checkDrive(path,{}),sha=await hashBlob(blob);
+                if(prior&&sha&&prior.sha256===sha&&prior.size===blob.size)return {ok:true,...prior,actualPath:path};
+                if(prior){const dot=path.lastIndexOf('.'),slash=path.lastIndexOf('/'),suffix='-rev-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,6);actualPath=dot>slash?path.slice(0,dot)+suffix+path.slice(dot):path+suffix;}
+            }
+            const result=await writeDrive(actualPath,blob,allowStopped);
+            return {ok:true,...result,actualPath};
         }
         if(!rootHandle)return {ok:false,error:'Kořenový adresář není vybrán. Nic nebylo uloženo do Downloads.',permanent:true};
         try{
             const result=await writeDisk(path,blob);
             run.bytes+=blob.size;
-            return {ok:true,...result};
+            return {ok:true,...result,actualPath:path};
         }catch(e){
             const lost=['NotAllowedError','SecurityError'].includes(e?.name);
             const error='Lokální zápis '+path+': '+e.message;
             if(lost){
                 rootHandle=null;rootNeedsPermission=true;displayRoot();
-                if(STATE.isRunning)STATE.shouldStop=true;
+                if(STATE.isRunning){STATE.shouldStop=true;runAbort?.abort();}
+                addLog(error,'error');
             }
             return {ok:false,error,permanent:true};
         }
@@ -595,101 +852,223 @@
             return /(^|\.)patreon\.com$/i.test(u.hostname)&&u.pathname==='/file';
         }catch{return false;}
     }
+    function trustedPatreonURL(raw){
+        try{const u=new URL(String(raw));return u.protocol==='https:'&&!u.port&&!u.username&&!u.password&&/(^|\.)(patreon\.com|patreonusercontent\.com)$/i.test(u.hostname);}catch{return false;}
+    }
+    function publicHttpsURL(raw){
+        try{
+            const u=new URL(String(raw));const host=u.hostname.toLowerCase().replace(/\.$/,'');
+            if(u.protocol!=='https:'||u.port||u.username||u.password||!host.includes('.')||/^(?:localhost|\[|\d+\.\d+\.\d+\.\d+$)/i.test(host)||/\.(?:local|localhost|internal|lan|home|test|invalid)$/i.test(host))return null;
+            if(/\/(?:logout|signout|unsubscribe|delete|remove|revoke|oauth|authorize|login|account|settings)(?:\/|$)/i.test(u.pathname))return null;
+            return u;
+        }catch{return null;}
+    }
+    function externalAllowed(url,promptUser=true){
+        if(trustedPatreonURL(url))return true;
+        if(!publicHttpsURL(url)||settings.externalLinks==='off')return false;
+        if(settings.externalLinks==='allow')return true;
+        if(!promptUser)return externalApproved!==false;
+        if(externalApproved===null)externalApproved=confirm('Povolit pro tuto relaci veřejné externí HTTPS odkazy bez cookies a bez automatického přesměrování? Patreon a jeho CDN zůstávají povolené.');
+        return externalApproved;
+    }
+    async function sniffBlob(blob){
+        if(!blob?.size)return {kind:'empty',ext:''};
+        const b=new Uint8Array(await blob.slice(0,512).arrayBuffer()),ascii=String.fromCharCode(...b),at=(...v)=>v.every((x,i)=>b[i]===x),prefix=(x)=>ascii.startsWith(x);
+        const clean=ascii.replace(/^\xEF\xBB\xBF/,'').trimStart();
+        if(/^<(?:!doctype\s+html|html|head|body|script)\b/i.test(clean))return {kind:'html',ext:'html'};
+        if(at(0xff,0xd8,0xff))return {kind:'image',ext:'jpg'};
+        if(at(137,80,78,71,13,10,26,10))return {kind:'image',ext:'png'};
+        if(prefix('GIF87a')||prefix('GIF89a'))return {kind:'image',ext:'gif'};
+        if(prefix('RIFF')&&ascii.slice(8,12)==='WEBP')return {kind:'image',ext:'webp'};
+        if(ascii.slice(4,8)==='ftyp'&&/avif|avis/.test(ascii.slice(8,40)))return {kind:'image',ext:'avif'};
+        if(prefix('BM'))return {kind:'image',ext:'bmp'};
+        if(at(73,73,42,0)||at(77,77,0,42))return {kind:'image',ext:'tiff'};
+        if(prefix('%PDF-'))return {kind:'document',ext:'pdf'};
+        if(/^\{\\rtf\d/i.test(clean))return {kind:'document',ext:'rtf'};
+        if(at(80,75,3,4)||at(80,75,5,6)||at(80,75,7,8))return {kind:'container',ext:'zip'};
+        if(at(0xd0,0xcf,0x11,0xe0,0xa1,0xb1,0x1a,0xe1))return {kind:'container',ext:'ole'};
+        if(prefix('Rar!'))return {kind:'container',ext:'rar'};
+        if(at(0x37,0x7a,0xbc,0xaf,0x27,0x1c))return {kind:'container',ext:'7z'};
+        if(at(31,139))return {kind:'container',ext:'gz'};
+        if(prefix('RIFF')&&ascii.slice(8,12)==='WAVE')return {kind:'audio',ext:'wav'};
+        if(prefix('fLaC'))return {kind:'audio',ext:'flac'};
+        if(prefix('OggS'))return {kind:'audio',ext:'ogg'};
+        if(prefix('ID3')||b[0]===255&&(b[1]&224)===224)return {kind:'audio',ext:'mp3'};
+        if(ascii.slice(4,8)==='ftyp')return {kind:'media',ext:'mp4'};
+        if(at(0x1a,0x45,0xdf,0xa3))return {kind:'media',ext:'webm'};
+        if(at(77,90)||at(0x7f,69,76,70))return {kind:'executable',ext:''};
+        return {kind:'unknown',ext:''};
+    }
     async function verifyAttachmentBlob(blob,name,headers=''){
         if(!blob?.size)throw new Error('Server vrátil prázdný soubor');
         const mime=(headers.match(/^content-type:\s*([^;\r\n]+)/im)?.[1]||blob.type||'').trim().toLowerCase();
-        if(/^(text\/html|application\/xhtml\+xml)$/.test(mime))throw new Error('Server vrátil HTML namísto přílohy ('+mime+')');
-        const head=await blob.slice(0,256).text();
-        if(/^\s*(?:<!doctype\s+html|<html|<head|<body)\b/i.test(head))throw new Error('Odpovědí je HTML, nikoli soubor');
-        if(/\.rtf$/i.test(name)&&!/^\s*\{\\rtf\d/i.test(head.replace(/^\uFEFF/,'')))throw new Error('Neplatná hlavička RTF (soubor není RTF)');
-        return true;
+        const actual=await sniffBlob(blob),ext=String(name).split('.').pop().toLowerCase();
+        if(actual.kind==='html'||/^(text\/html|application\/xhtml\+xml)$/.test(mime))throw new Error('Server vrátil HTML namísto přílohy.');
+        if(actual.kind==='executable'||/^(exe|msi|bat|cmd|ps1|vbs|scr|com|dll|js|jar|apk|hta|lnk)$/i.test(ext))throw statusError('EXTERNAL_BLOCKED','Spustitelný soubor není automaticky archivován.');
+        const expected={rtf:['rtf'],pdf:['pdf'],jpg:['jpg'],jpeg:['jpg'],png:['png'],gif:['gif'],webp:['webp'],avif:['avif'],bmp:['bmp'],tif:['tiff'],tiff:['tiff'],zip:['zip'],docx:['zip'],xlsx:['zip'],pptx:['zip'],odt:['zip'],ods:['zip'],epub:['zip'],doc:['ole'],xls:['ole'],ppt:['ole'],rar:['rar'], '7z':['7z'],gz:['gz'],mp3:['mp3'],wav:['wav'],flac:['flac'],ogg:['ogg'],ogv:['ogg'],mp4:['mp4'],m4a:['mp4'],m4v:['mp4'],mov:['mp4'],mkv:['webm'],webm:['webm']};
+        if(expected[ext]&&!expected[ext].includes(actual.ext))throw new Error('Formát neodpovídá příponě .'+ext+' (zjištěno '+(actual.ext||'neznámý formát')+').');
+        if(!['json','txt','csv','xml'].includes(ext)&&/application\/json/.test(mime)&&actual.kind==='unknown')throw new Error('Server vrátil JSON místo souboru.');
+        return actual;
     }
     async function fetchAttachment(url){
-        // Native /file requires the current authenticated session. Signed CDN URLs do not need cookies.
-        // GM XHR follows redirects and can read cross-origin binary data.
         try{return await requestLinked(url);}
         catch(e){
-            if(!nativePatreonAttachment(url)||STATE.shouldStop)throw e;
-            // Same-origin browser fetch is useful when the userscript extension loses session cookies.
+            if(!nativePatreonAttachment(url)||isAbort(e)||e?.status===429||e?.code==='EXTERNAL_BLOCKED')throw e;
             try{
-                const r=await fetch(url,{credentials:'include',signal:AbortSignal.timeout(60000)});
-                if(!r.ok)throw new Error('HTTP '+r.status);
-                return {response:await r.blob(),responseHeaders:[...r.headers].map(([k,v])=>k+': '+v).join('\r\n'),finalUrl:r.url};
-            }catch(f){throw new Error('GM XHR: '+e.message+'; fetch: '+f.message);}
+                const r=await controlledFetch(url,{credentials:'include',pdlResponse:'blob'});
+                if(!trustedPatreonURL(r.response.url))throw new Error('Přesměrování mimo Patreon odmítnuto.');
+                return {response:r.body,responseHeaders:[...r.response.headers].map(([k,v])=>k+': '+v).join('\r\n'),finalUrl:r.response.url};
+            }catch(f){if(isAbort(f))throw f;throw Object.assign(new Error('GM XHR: '+e.message+'; fetch: '+f.message),{status:f.status||e.status,code:f.code||e.code,retryAfter:f.retryAfter||e.retryAfter});}
         }
     }
     async function transferAttachment(att,path){
         const urls=[...new Set([att.fallback,att.url,...(att.candidates||[])].filter(Boolean))];
-        let last='Žádná dostupná varianta přílohy';
+        let last=null;
         for(let attempt=0;attempt<=settings.retries;attempt++){
             for(const url of urls){
-                if(!await canContinue())return {ok:false,error:'Přerušeno'};
-                const label=nativePatreonAttachment(url)?'Patreon /file':url===att.fallback?'podepsaná CDN adresa':'zdroj přílohy';
+                if(!await canContinue())throw stopError();
                 try{
                     const res=await fetchAttachment(url);
                     await verifyAttachmentBlob(res.response,att.name,res.responseHeaders||'');
                     const result=await saveArchiveBlob(res.response,path);
-                    if(result.ok){addLog('Příloha uložena: '+att.name+' ('+res.response.size+' B; '+label+').','success');return {...result,url};}
+                    if(result.ok){addLog('Příloha uložena: '+att.name+' ('+res.response.size+' B).','success');return {...result,url};}
                     if(result.permanent)return result;
-                    last=result.error||'Uložení souboru selhalo';
-                    addLog('Příloha '+att.name+' ('+label+'): '+last,'warn');
-                }catch(e){last=e.message;addLog('Příloha '+att.name+' ('+label+'): '+last,'warn');}
+                    last=new Error(result.error||'Uložení selhalo');
+                }catch(e){if(isAbort(e)||e.code==='EXTERNAL_BLOCKED')throw e;last=e;addLog('Příloha '+att.name+': '+e.message,'warn');if(e.status===429)break;}
             }
-            if(attempt<settings.retries&&!STATE.shouldStop){run.retries++;await sleep(1000*2**attempt);}
+            if(last?.status===403||last?.status===404)break; // refresh the detail instead of retrying an expired URL
+            if(attempt<settings.retries&&!STATE.shouldStop)await retryWait(last,attempt);
         }
-        return {ok:false,error:last};
+        throw last||new Error('Žádná dostupná varianta přílohy');
     }
     async function archiveTransfer(urls,path,kind){
-        let last='Žádná dostupná varianta souboru';
+        let last=null;
         for(let attempt=0;attempt<=settings.retries;attempt++){
             for(const url of [...new Set(urls.filter(Boolean))]){
-                if(!await canContinue())return {ok:false,error:'Přerušeno'};
+                if(!await canContinue())throw stopError();
                 try{
-                    const res=await requestLinked(url);
-                    if(!await canContinue())return {ok:false,error:'Přerušeno'};
-                    const blob=res.response;
-                    const mime=(blob.type||'').toLowerCase();
-                    if(!blob.size||(/text\/html/.test(mime)&&kind!=='page')||(kind==='image'&&mime&&!/^image\//.test(mime)&&mime!=='application/octet-stream'))throw new Error('Neočekávaný typ odpovědi: '+mime);
-                    const written=await saveArchiveBlob(blob,path);
-                    if(written.ok)return {...written,url};
+                    const r=await requestLinked(url),blob=r.response;
+                    if(!await canContinue())throw stopError();
+                    const actual=await sniffBlob(blob);
+                    if(kind==='image'&&actual.kind!=='image')throw new Error('Odpověď není platný obrázek ('+(actual.ext||'neznámý formát')+').');
+                    if(actual.kind==='empty'||actual.kind==='html'&&kind!=='page')throw new Error('Neočekávaná odpověď: '+actual.kind);
+                    const adjusted=kind==='image'&&actual.ext?path.replace(/\.[^.\/]+$/,'.'+actual.ext):path;
+                    const written=await saveArchiveBlob(blob,adjusted);
+                    if(written.ok)return {...written,url,actualPath:written.actualPath||adjusted};
                     if(written.permanent)return written;
-                    last=written.error||'Uložení selhalo';
-                }catch(e){last=e.message;addLog('Přenos: '+last,'warn');}
+                    last=new Error(written.error||'Uložení selhalo');
+                }catch(e){if(isAbort(e)||e.code==='EXTERNAL_BLOCKED')throw e;last=e;addLog('Přenos: '+e.message,'warn');if(e.status===429)break;}
             }
-            if(attempt<settings.retries&&!STATE.shouldStop){run.retries++;await sleep(1000*2**attempt);}
+            if(last?.status===403||last?.status===404)break;
+            if(attempt<settings.retries&&!STATE.shouldStop)await retryWait(last,attempt);
         }
-        return {ok:false,error:last};
+        return {ok:false,error:last?.message||'Přenos selhal',status:last?.status};
     }
     function logFile(key,path,record,result) {
         if (!activePost) return;
         for(const k of Object.keys(activePost.files))if(k!==key&&activePost.files[k].path===path)delete activePost.files[k];
-        activePost.files[key] = {path,record,done:true,size:result.size??null,sha256:result.sha256??null,verified:result.verified||'GM',...(result.driveId?{driveId:result.driveId}:{})};
-        checkpoint();
+        const previous=activePost.files[key];if(previous?.path&&previous.path!==path&&previous.done){activePost.fileVersions||=[];activePost.fileVersions.push({...previous,archived:true});}
+        activePost.files[key] = {path,record,done:true,size:result.size??null,sha256:result.sha256??null,lastModified:result.lastModified??null,verified:result.verified||'size',...(result.driveId?{driveId:result.driveId}:{})};
+        clearPostFailure(activeScope,activePostId,key);checkpoint();
     }
-    function downloadMetrics() {
-        const seconds = Math.max(1,(Date.now()-run.started)/1000);
-        const rate=(run.bytes+run.inflight)/seconds;
-        const remaining=run.finished ? seconds/run.finished*Math.max(0,run.known-run.finished):null;
+    function downloadMetrics(){
+        const now=Date.now(),paused=run.pausedAt?now-run.pausedAt:0;
+        const elapsed=Math.max(0,(now-run.started)/1000);
+        const transferSeconds=run.transferStarted?Math.max(.001,(now-run.transferStarted-run.pausedMs-paused)/1000):0;
+        const rate=transferSeconds?Math.max(0,run.bytes-(run.transferBaseline||0)+run.inflight)/transferSeconds:0;
+        const remaining=run.phase==='transfer'&&run.finished?transferSeconds/run.finished*Math.max(0,run.known-run.finished):null;
         const fmt=t=>Math.floor(t/3600)+':'+String(Math.floor(t/60)%60).padStart(2,'0')+':'+String(Math.floor(t)%60).padStart(2,'0');
         const mb=n=>(n/1048576).toFixed(1)+' MB';
         const el=document.getElementById('pdl-metrics');
-        if(el) el.textContent = `${run.finished}/${run.known} postů (načtené) | ${run.reused} využito | ${run.checked} ověřeno | ${run.updated} změněno | ${run.retries} opakování | ${mb(run.bytes+run.inflight)}${run.sizeUnknown?'+':''} | ${mb(rate)}/s | ${run.started?fmt(seconds):'0:00:00'} | ETA ${remaining==null?'—':fmt(remaining)}`;
+        if(el)el.textContent=(run.phase==='discovery'?'Index: '+run.known+' nalezeno':run.phase==='audit'?'Kontrola archivu':run.finished+'/'+run.known+' příspěvků')+
+            ' | '+run.completed+' hotovo | '+run.skipped+' přeskočeno | '+run.failed+' nedokončeno | '+run.reused+' soub. převzato | '+mb(run.bytes+run.inflight)+' | '+mb(rate)+'/s (průměr) | '+(run.started?fmt(elapsed):'0:00:00')+' | ETA '+(remaining==null?'—':fmt(remaining));
     }
-    function matchFilters(title,tags,date) {
-        const query=settings.keyword.trim().toLowerCase(), tag=settings.tagFilter.trim().toLowerCase();
-        if(query && !title.toLowerCase().includes(query)) return false;
-        if(tag && !(tags||[]).some(t=>t.toLowerCase().includes(tag))) return false;
-        if(settings.dateFrom || settings.dateTo) {
-            if(!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
-            if(settings.dateFrom && date<settings.dateFrom) return false;
-            if(settings.dateTo && date>settings.dateTo) return false;
+    function matchFilters(title,tags,date){
+        const query=settings.keyword.trim().toLowerCase(),tag=settings.tagFilter.trim().toLowerCase();
+        if(query&&!String(title).toLowerCase().includes(query))return false;
+        if(tag&&!(tags||[]).some(t=>t.toLowerCase().includes(tag)))return false;
+        if(settings.dateFrom||settings.dateTo){
+            if(!/^\d{4}-\d{2}-\d{2}$/.test(date))return false;
+            if(settings.dateFrom&&date<settings.dateFrom)return false;
+            if(settings.dateTo&&date>settings.dateTo)return false;
         }
         return true;
+    }
+    function normalizedDate(raw){
+        const value=String(raw||'').trim();
+        if(!/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.test(value))return '';
+        if(!Number.isFinite(Date.parse(value)))return '';
+        if(value.length===10){const check=new Date(value+'T00:00:00Z').toISOString().slice(0,10);return check===value?value:'';}
+        if(!/(?:Z|[+-]\d{2}:?\d{2})$/i.test(value))return '';
+        return new Date(value).toISOString();
+    }
+    function compareId(a,b){
+        const x=String(a||''),y=String(b||'');return x.length-y.length||x.localeCompare(y);
+    }
+    function orderPosts(posts,order=settings.order){
+        const oldest=order==='oldest';
+        return [...posts].sort((a,b)=>{
+            const x=normalizedDate(a.publishedAt||a.dateIso||a.date),y=normalizedDate(b.publishedAt||b.dateIso||b.date);
+            if(!x!==!y)return x?-1:1;
+            const byDate=x&&y?Date.parse(x)-Date.parse(y):0;
+            return (oldest?1:-1)*(byDate||compareId(a.id,b.id));
+        });
+    }
+    function publishedFromDoc(doc,html=''){
+        const candidate=doc.querySelector('meta[property="article:published_time"],meta[itemprop="datePublished"]')?.content||
+            doc.querySelector('[data-tag="post-published-at"] time[datetime], time[itemprop="datePublished"][datetime], article time[datetime]')?.getAttribute('datetime')||
+            doc.querySelector('[data-tag="post-published-at"][datetime]')?.getAttribute('datetime');
+        if(normalizedDate(candidate))return normalizedDate(candidate);
+        const match=String(html).replace(/\\+"/g,'"').match(/"published_at"\s*:\s*"([^"]+)"/);
+        return normalizedDate(match?.[1]);
+    }
+    async function waitCancelable(ms){
+        const end=Date.now()+Math.max(0,ms);
+        while(Date.now()<end){if(STATE.isRunning&&!await canContinue())throw stopError();await sleep(Math.min(250,end-Date.now()));}
+    }
+    function retryAfterMs(value){
+        if(!value)return 0;const n=Number(value);
+        return Number.isFinite(n)&&n>=0?n*1000:Math.max(0,Date.parse(value)-Date.now())||0;
+    }
+    function httpFailure(status,headers){
+        const after=typeof headers?.get==='function'?headers.get('Retry-After'):String(headers||'').match(/^retry-after:\s*([^\r\n]+)/im)?.[1];
+        const e=statusError(status===429?'RATE':status===401?'AUTH':status===404||status===410?'UNAVAILABLE':'HTTP','HTTP '+status,status);
+        e.retryAfter=retryAfterMs(after);
+        if(status===429||status===503&&e.retryAfter){const delay=e.retryAfter||10000;nextNetworkAt=Math.max(nextNetworkAt,Date.now()+delay);}
+        return e;
+    }
+    async function networkGate(){
+        const delay=nextNetworkAt-Date.now();
+        if(delay<=0)return;
+        if(delay>300000)throw statusError('RATE','Server požaduje delší prodlevu; položka zůstává ve frontě.',429);
+        addLog('Omezení serveru: čekám '+Math.ceil(delay/1000)+' s.','warn');await waitCancelable(delay);
+    }
+    async function retryWait(error,attempt){
+        if(isAbort(error))throw stopError();
+        if(error?.retryAfter>300000)throw statusError('RATE','Server požaduje čekání delší než 5 minut; pokračuj později.',429);
+        run.retries++;
+        await waitCancelable(Math.max(error?.retryAfter||0,1000*2**attempt)+Math.random()*200);
+    }
+    async function controlledFetch(url,options={},timeout=60000){
+        if(STATE.isRunning&&!await canContinue())throw stopError();
+        await networkGate();
+        const ctrl=new AbortController(),parent=runAbort?.signal;
+        const abort=()=>ctrl.abort();
+        if(parent?.aborted)throw stopError();
+        parent?.addEventListener('abort',abort,{once:true});pendingFetches.add(ctrl);
+        const timer=setTimeout(()=>ctrl.abort(),timeout);
+        try{
+            const res=await fetch(url,{...options,signal:ctrl.signal});
+            if(!res.ok)throw httpFailure(res.status,res.headers);
+            // Read the body before releasing the timeout/abort registration.
+            return {response:res,body:await (options.pdlResponse==='blob'?res.blob():options.pdlResponse==='json'?res.json():res.text())};
+        }catch(e){if(parent?.aborted||STATE.shouldStop&&STATE.isRunning)throw stopError();throw e;}
+        finally{clearTimeout(timer);pendingFetches.delete(ctrl);parent?.removeEventListener('abort',abort);}
     }
     function backupData() {
         const legacy={};
         if(typeof GM_listValues==='function') for(const k of GM_listValues()) if(/^patreon_(history_|catalog_)/.test(k)) legacy[k]=GM_getValue(k);
-        return {format:'patreon-downloader-backup',schema:2,settings:{...settings},archive,legacy};
+        const profiles={};if(typeof GM_listValues==='function')for(const k of GM_listValues())if(k.startsWith(PROFILE_PREFIX))profiles[k.slice(PROFILE_PREFIX.length)]=GM_getValue(k);return {format:'patreon-downloader-backup',schema:2,settings:{...settings},profiles,archive,legacy};
     }
     async function exportBackup() {
         if(STATE.isRunning||galleryBusy||drivePairBusy||destinationLock) return;
@@ -697,7 +1076,7 @@
         try{
             if(driveEnabled())await assertDriveReady();
             else await assertLocalReady();
-            const out=await saveArchiveText(JSON.stringify(backupData(),null,2),'Patreon-backup-'+new Date().toISOString().slice(0,10)+'.json','application/json');
+            const out=await saveArchiveText(JSON.stringify(backupData(),null,2),'Patreon-backup-'+new Date().toISOString().slice(0,10)+'.json','application/json',true);
             addLog(out.ok?'Záloha uložena.':'Záloha selhala.',out.ok?'success':'error');
         }catch(e){addLog('Záloha: '+e.message,'error');}
         finally{destinationLock=false;}
@@ -707,7 +1086,7 @@
         for(const [key,scope] of Object.entries(data.archive.scopes)) {
             if(!scope||typeof scope.creator!=='string'||!validPath(scope.folder)||!scope.posts||typeof scope.posts!=='object') continue;
             const destination=scope.target||'local';
-            if(destination!=='local'&&!/^drive:[\w-]{10,}$/.test(destination))continue;
+            if(!isLocalTarget(destination)&&!/^drive:[\w-]{10,}$/.test(destination))continue;
             const target=scopeFor(scope.creator,scope.folder,destination);
             for(const [id,p] of Object.entries(scope.posts)) {
                 if(!/^\d+$/.test(id)||!p||typeof p.files!=='object') continue;
@@ -715,7 +1094,9 @@
                 const old=target.posts[id];
                 target.posts[id]={...p,...old,files:{...safeFiles,...old?.files}};
             }
-            target.pending=[...new Map([...(scope.pending||[]),...(target.pending||[])].filter(x=>x&&/^\d+$/.test(x.id)&&extractPostId(x.url)===String(x.id)).map(x=>[x.id,x])).values()];
+            target.pending=mergePending(scope.pending,target.pending);
+            for(const f of Object.values(scope.failures||{}))if(f&&/^\d+$/.test(String(f.postId))&&typeof f.key==='string')target.failures[f.postId+'|'+f.key]={...f,error:redactLog(f.error)};
+            target.catalogDirty=true;
         }
         for(const [k,v] of Object.entries(data.legacy||{})) if(/^patreon_(history_|catalog_)/.test(k)&&Array.isArray(v)) {
             if(k.startsWith('patreon_history_')) GM_setValue(k,[...new Set([...v,...GM_getValue(k,[])])]);
@@ -723,57 +1104,63 @@
         }
         for(const k of Object.keys(settings)) if(Object.hasOwn(data.settings||{},k)&&typeof data.settings[k]===typeof settings[k]) settings[k]=data.settings[k];
         settings.retries=Math.min(4,Math.max(0,Number(settings.retries)||0));
-        if(!['sync','new','missing','updated','all','current','selected'].includes(settings.mode))settings.mode='sync';
+        if(!['sync','new','missing','updated','all','current','selected','failed'].includes(settings.mode))settings.mode='sync';
         if(!['legacy','post','year','flat'].includes(settings.layout))settings.layout='legacy';
         if(!['local','drive'].includes(settings.storageTarget))settings.storageTarget='local';
+        for(const [creator,value] of Object.entries(data.profiles||{}))if(creator&&creator.length<=150&&value&&typeof value==='object')GM_setValue(PROFILE_PREFIX+creator,normalizeSettings(value));
         saveSettings();persistArchive();
     }
 
-    function saveSettings() {
-        GM_setValue(SETTINGS_KEY, settings);
+    function saveSettings(){
+        if(profileCreator)GM_setValue(PROFILE_PREFIX+profileCreator,{...settings});
+        // Global fallback never preserves a custom path or active filters from another author.
+        GM_setValue(SETTINGS_KEY,{...settings,customFolder:'',keyword:'',tagFilter:'',dateFrom:'',dateTo:'',selectedIds:''});
     }
-
-    // =========================================================================
-    // 2. DETEKCE UMĚLCE A HISTORIE STAŽENÉHO
-    // =========================================================================
-    function getCreatorInfo() {
-        const creatorLink = document.querySelector('a[aria-label="Link to creator\'s page"]');
-        if (isPostDetail() && creatorLink) {
-            const creatorPath = new URL(creatorLink.href).pathname.split('/').filter(Boolean).pop();
-            if (creatorPath) {
-                STATE.creatorName = sanitizeFileName(creatorPath);
-                STATE.baseFolder = safeFolder(document.getElementById('pdl-folder')?.value || settings.customFolder || `Patreon/${STATE.creatorName}`);
-                return STATE.creatorName;
-            }
-        }
-        const pathSegments = window.location.pathname.split('/').filter(Boolean);
-        let detected = '';
-
-        for (let seg of pathSegments) {
-            if (['cw', 'c', 'm', 'collection', 'posts', 'home', 'messages', 'settings', 'notifications', 'login', 'signup'].includes(seg.toLowerCase())) {
-                continue;
-            }
-            detected = seg;
-            break;
-        }
-
-        if (!detected) {
-            const brandEl = document.querySelector('[data-tag="creator-page-title"], [data-tag="creator-name"]');
-            if (brandEl && brandEl.textContent.trim()) {
-                const text = brandEl.textContent.trim();
-                if (!['recent posts', 'posts', 'home'].includes(text.toLowerCase())) {
-                    detected = text;
+    function creatorFromDoc(doc=document,url=location.href){
+        try{
+            const u=new URL(url,'https://www.patreon.com');
+            const parts=u.pathname.split('/').filter(Boolean);
+            const reserved=new Set(['cw','c','m','collection','posts','home','messages','settings','notifications','login','signup','membership','explore','search']);
+            if(postURL(u.href)){
+                const link=doc.querySelector('a[aria-label="Link to creator\'s page"], [data-tag="creator-name"] a[href], a[data-tag="creator-name"]');
+                if(link){
+                    const p=new URL(link.getAttribute('href')||link.href,u).pathname.split('/').filter(Boolean);
+                    const candidate=p.filter(x=>!reserved.has(x.toLowerCase())).at(-1);if(candidate)return sanitizeFileName(candidate);
                 }
+                const idx=parts.indexOf('posts');if(idx>0){const value=parts[idx-1];if(!reserved.has(value.toLowerCase()))return sanitizeFileName(value);}
+                return '';
             }
+            const value=parts.find(x=>!reserved.has(x.toLowerCase()));
+            if(value)return sanitizeFileName(value);
+            const name=doc.querySelector('[data-tag="creator-page-title"],[data-tag="creator-name"]')?.textContent?.trim();
+            return name&&!reserved.has(name.toLowerCase())?sanitizeFileName(name):'';
+        }catch{return '';}
+    }
+    const CHECKBOX_IDS={dlImages:'pdl-opt-img',dlAttachments:'pdl-opt-att',dlLinkedPages:'pdl-opt-links',dlPostsHtml:'pdl-opt-post',generateGallery:'pdl-opt-gallery',preferLargeVariants:'pdl-opt-prefer-large'};
+    const PROFILE_CONTROLS=['storageTarget','mode','selectedIds','keyword','tagFilter','dateFrom','dateTo','layout','retries','dlAV','centralGallery','compactList','galleryEvery','order','dlComments','externalLinks','delayBetweenPosts','galleryPageSize'];
+    function applyProfileControls(){
+        for(const [key,id] of Object.entries(CHECKBOX_IDS)){const el=document.getElementById(id);if(el)el.checked=!!settings[key];}
+        for(const key of PROFILE_CONTROLS){const el=document.getElementById('pdl-'+key);if(!el)continue;if(el.type==='checkbox')el.checked=settings[key];else el.value=settings[key];}
+        const folder=document.getElementById('pdl-folder');if(folder)folder.value=STATE.baseFolder;
+        const label=document.getElementById('pdl-profile');if(label)label.textContent=STATE.creatorName?'Autor: '+STATE.creatorName:'Otevři stránku konkrétního autora.';
+        displayRoot();
+    }
+    function getCreatorInfo(){
+        const detected=creatorFromDoc();
+        if(!detected){STATE.creatorName='';STATE.baseFolder='';return '';}
+        if(profileCreator!==detected){
+            if(STATE.isRunning)return STATE.creatorName;
+            Object.assign(settings,newProfileSettings(detected));profileCreator=detected;
+            STATE.creatorName=detected;STATE.baseFolder=safeFolder(settings.customFolder||'Patreon/'+detected);
+            applyProfileControls();
+        }else{
+            STATE.creatorName=detected;
+            STATE.baseFolder=safeFolder(settings.customFolder||'Patreon/'+detected);
         }
-
-        STATE.creatorName = sanitizeFileName(detected || 'creator');
-        STATE.baseFolder = safeFolder(document.getElementById('pdl-folder')?.value || settings.customFolder || `Patreon/${STATE.creatorName}`);
         return STATE.creatorName;
     }
-
     function getHistoryStorageKey() {
-        return driveEnabled()?'patreon_history_drive_'+(drivePair?.rootId||'unpaired')+'|'+STATE.baseFolder+'|'+(STATE.creatorName||'default'):'patreon_history_'+(STATE.creatorName||'default');
+        return 'patreon_history_25:'+archiveTarget()+'|'+STATE.baseFolder+'|'+(STATE.creatorName||'default');
     }
 
     function loadDownloadedHistory() {
@@ -782,8 +1169,7 @@
     }
 
     function saveToDownloadedHistory(postId) {
-        const set = loadDownloadedHistory();
-        set.add(String(postId));
+        const set=loadDownloadedHistory();set.add(String(postId));
         GM_setValue(getHistoryStorageKey(), Array.from(set));
     }
 
@@ -825,6 +1211,9 @@
         overflow: hidden;
         transition: transform 0.25s ease, opacity 0.25s ease;
     }
+    #patreon-dl-hud .pdl-section{background:#1a1b20;border:1px solid #262830;border-radius:8px;padding:8px}
+    #patreon-dl-hud .pdl-section summary{cursor:pointer;font-size:12px;font-weight:650;margin-bottom:6px;color:#e5e7eb}
+    #patreon-dl-hud .pdl-section:not([open]) summary{margin-bottom:0}
     #patreon-dl-hud.minimized .pdl-body {
         display: none;
     }
@@ -1084,6 +1473,8 @@
                 </div>
             </div>
             <div class="pdl-body" id="pdl-body">
+                <div id="pdl-profile" style="color:#9ca3af;font-size:12px">${escapeHtml(STATE.creatorName||'Otevři konkrétního autora')}</div>
+                <details open class="pdl-section"><summary>Obsah archivu</summary>
                 <div class="pdl-checkbox-group">
                     <label class="pdl-checkbox-label">
                         <input type="checkbox" id="pdl-opt-img" ${settings.dlImages ? 'checked' : ''}>
@@ -1114,6 +1505,8 @@
                     </label>
                 </div>
 
+                </details>
+                <details open class="pdl-section"><summary>Cílové úložiště</summary>
                 <div class="pdl-input-group">
                     <label>Umístění uvnitř cílové složky:</label>
                     <input type="text" class="pdl-input" id="pdl-folder" value="${escapeHtml(STATE.baseFolder)}">
@@ -1132,7 +1525,7 @@
                     <button class="pdl-btn pdl-btn-secondary" id="pdl-pick-root">Vybrat kořenový adresář</button>
                     <span id="pdl-root-info" style="font-size:11px;color:#9ca3af;overflow-wrap:anywhere" role="status">Vyber kořen a povol zápis.</span>
                     <button class="pdl-btn pdl-btn-secondary" id="pdl-clear-root">Odebrat výběr složky</button>
-                    <label>Režim archivace</label>
+                    </div></details><details open class="pdl-section"><summary>Pořadí a režim archivace</summary><div class="pdl-input-group"><label>Pořadí stahování</label><select class="pdl-input" id="pdl-order"><option value="newest">Nejnovější → nejstarší</option><option value="oldest">Nejstarší → nejnovější</option></select><label>Režim archivace</label>
                     <select class="pdl-input" id="pdl-mode">
                         <option value="sync">Synchronizovat nové, změny a chybějící</option>
                         <option value="new">Pouze nové (podle historie)</option>
@@ -1140,22 +1533,22 @@
                         <option value="updated">Zkontrolovat změny příspěvků</option>
                         <option value="all">Znovu stáhnout vše</option>
                         <option value="current">Pouze aktuální příspěvek</option>
-                        <option value="selected">Vybrané ID / odkazy</option>
+                        <option value="selected">Vybrané ID / odkazy</option><option value="failed">Opakovat chybné / nedokončené</option>
                     </select>
                     <textarea id="pdl-selectedIds" class="pdl-input" placeholder="ID nebo adresy příspěvků (režim Vybrané)"></textarea>
                     <input id="pdl-keyword" class="pdl-input" placeholder="Název obsahuje…">
                     <input id="pdl-tagFilter" class="pdl-input" placeholder="Tag / kolekce obsahuje…">
                     <label>Datum od – do (volitelné)</label>
                     <div style="display:flex;gap:4px"><input type="date" id="pdl-dateFrom" class="pdl-input" style="min-width:0;width:50%"><input type="date" id="pdl-dateTo" class="pdl-input" style="min-width:0;width:50%"></div>
-                    <label>Struktura nových souborů</label>
+                    </div></details><details class="pdl-section"><summary>Pokročilé nastavení</summary><div class="pdl-input-group"><label>Struktura nových souborů</label>
                     <select id="pdl-layout" class="pdl-input"><option value="legacy">Původní (podle typu)</option><option value="post">Každý příspěvek zvlášť</option><option value="year">Podle roku a typu</option><option value="flat">Vše v jedné složce</option></select>
-                    <label>Opakování přenosu</label><input id="pdl-retries" class="pdl-input" type="number" min="0" max="4">
+                    <label>Opakování přenosu</label><input id="pdl-retries" class="pdl-input" type="number" min="0" max="4"><label>Prodleva mezi příspěvky (s)</label><input id="pdl-delayBetweenPosts" class="pdl-input" type="number" min="0.5" max="60" step="0.5"><label>Externí odkazy</label><select id="pdl-externalLinks" class="pdl-input"><option value="ask">Povolit až po potvrzení (mimo Patreon)</option><option value="off">Pouze Patreon a jeho CDN</option><option value="allow">HTTPS odkazy (bez přihlášení)</option></select><label class="pdl-checkbox-label"><input id="pdl-dlComments" type="checkbox"> Komentáře včetně dostupných dalších stránek</label><label>Počet položek galerie na stránku</label><input id="pdl-galleryPageSize" class="pdl-input" type="number" min="30" max="200">
                     <label class="pdl-checkbox-label"><input id="pdl-dlAV" type="checkbox"> Video a audio (přímé soubory)</label>
                     <label>Průběžná galerie – po kolika příspěvcích</label><input id="pdl-galleryEvery" class="pdl-input" type="number" min="1" max="100">
                     <label class="pdl-checkbox-label"><input id="pdl-centralGallery" type="checkbox"> Centrální galerie všech autorů</label>
                     <label class="pdl-checkbox-label"><input id="pdl-compactList" type="checkbox"> Odlehčený výpis (jen názvy a datumy)</label>
                 </div>
-                <div class="pdl-actions">
+                </details><div class="pdl-actions">
                     <button class="pdl-btn pdl-btn-secondary" id="pdl-backup">Export zálohy</button>
                     <button class="pdl-btn pdl-btn-secondary" id="pdl-import">Import zálohy</button>
                     <input id="pdl-import-file" type="file" accept=".json,application/json" hidden>
@@ -1193,13 +1586,13 @@
 
                 <div id="pdl-metrics" style="font-size:11px;color:#b9c1cd;line-height:1.55"></div>
                 <div class="pdl-actions">
-                    <button class="pdl-btn pdl-btn-secondary" id="pdl-audit">Kontrola a oprava archivu</button>
+                    <button class="pdl-btn pdl-btn-secondary" id="pdl-audit">Hloubková kontrola</button><button class="pdl-btn pdl-btn-secondary" id="pdl-failures">Chyby a fronta</button>
                     <button class="pdl-btn pdl-btn-secondary" id="pdl-gallery-now">Uložit galerii nyní</button>
                     <button class="pdl-btn pdl-btn-secondary" id="pdl-log-open">Celý log</button>
                     <button class="pdl-btn pdl-btn-secondary" id="pdl-log-copy">Kopírovat log</button>
                 </div>
                 <div class="pdl-logs" id="pdl-logs">
-                    <div class="pdl-log-line pdl-log-info">[Systém] Skript připraven (v2.4.1). Klikněte na Spustit.</div>
+                    <div class="pdl-log-line pdl-log-info">[Systém] Skript připraven (v2.5.0). Klikněte na Spustit.</div>
                 </div>
             </div>
         `;
@@ -1228,7 +1621,7 @@
             toggleMinimize();
         });
         toggleBtn.addEventListener('click', toggleMinimize);
-        resetHistBtn.addEventListener('click', clearDownloadedHistory);
+        resetHistBtn.addEventListener('click',()=>{if(!STATE.isRunning&&!destinationLock&&!galleryBusy&&!drivePairBusy)lockedArchive(async()=>{if(driveEnabled())await assertDriveReady();else await assertLocalReady();clearDownloadedHistory();});});
 
         ['dlImages', 'dlAttachments', 'dlLinkedPages', 'dlPostsHtml', 'generateGallery', 'preferLargeVariants'].forEach(key => {
             const elId = key === 'dlImages' ? 'pdl-opt-img' :
@@ -1246,17 +1639,17 @@
         });
 
         document.getElementById('pdl-folder').addEventListener('input', (e) => {
-            if(destinationLock||galleryBusy){e.target.value=STATE.baseFolder;return;}
+            if(STATE.isRunning||destinationLock||galleryBusy){e.target.value=STATE.baseFolder;return;}
             settings.customFolder = e.target.value.trim();
             saveSettings();
             getCreatorInfo();
             displayRoot();
         });
 
-        for(const key of ['storageTarget','mode','selectedIds','keyword','tagFilter','dateFrom','dateTo','layout','retries','dlAV','centralGallery','compactList','galleryEvery']) {
+        for(const key of PROFILE_CONTROLS) {
             const el=document.getElementById('pdl-'+key);
             if(el.type==='checkbox') el.checked=settings[key]; else el.value=settings[key];
-            el.addEventListener('change',()=>{if(key==='storageTarget'&&(STATE.isRunning||galleryBusy||drivePairBusy||destinationLock)){el.value=settings[key];return;}settings[key]=el.type==='checkbox'?el.checked:key==='retries'?Math.min(4,Math.max(0,Number(el.value)||0)):key==='galleryEvery'?Math.min(100,Math.max(1,Number(el.value)||25)):el.value;saveSettings();if(key==='compactList')configureCompact();if(key==='storageTarget')displayRoot();});
+            el.addEventListener('change',()=>{if(STATE.isRunning||galleryBusy||drivePairBusy||destinationLock){if(el.type==='checkbox')el.checked=settings[key];else el.value=settings[key];return;}settings[key]=el.type==='checkbox'?el.checked:el.type==='number'?Number(el.value):el.value;Object.assign(settings,normalizeSettings(settings));saveSettings();if(key==='compactList')configureCompact();if(key==='storageTarget')displayRoot();});
         }
         document.getElementById('pdl-drive-pair').onclick=pairGoogleDrive;
         document.getElementById('pdl-drive-test').onclick=testGoogleDrive;
@@ -1265,34 +1658,34 @@
             GM_setValue(DRIVE_PAIR_KEY,null);drivePair=null;driveConnectionStatus='';displayRoot();addLog('Párování Google Disku odebráno z prohlížeče.','info');
         };
         document.getElementById('pdl-drive-open').onclick=()=>{if(validDrivePair(drivePair))window.open('https://drive.google.com/drive/folders/'+drivePair.rootId,'_blank','noopener,noreferrer');};
-        document.getElementById('pdl-drive-catalog').onclick=openDriveCatalog;
-        document.getElementById('pdl-audit').onclick=requestArchiveAudit;
+        document.getElementById('pdl-drive-catalog').onclick=()=>{if(!driveEnabled()||STATE.isRunning||galleryBusy||drivePairBusy||destinationLock)return;const tab=window.open('about:blank','_blank');if(!tab){addLog('Povol vyskakovací okna pro online galerii.','warn');return;}lockedArchive(()=>openDriveCatalog(tab));};
+        document.getElementById('pdl-audit').onclick=()=>lockedArchive(requestArchiveAudit);document.getElementById('pdl-failures').onclick=showFailureQueue;
         displayRoot();
         document.getElementById('pdl-pick-root').onclick=pickArchiveRoot;
         document.getElementById('pdl-clear-root').onclick=async()=>{
             if(STATE.isRunning||driveEnabled()||galleryBusy||destinationLock||drivePairBusy||rootRestoring)return;
             destinationLock=true;
-            try{rootHandle=null;rootNeedsPermission=false;await storedHandle(null,true);}
+            try{rootHandle=null;rootId='';rootNeedsPermission=false;await storedHandle(null,true);}
             catch{addLog('Kořen odebrán pro tuto stránku; uloženou volbu se nepodařilo vymazat.','warn');}
             finally{destinationLock=false;displayRoot();}
         };
-        document.getElementById('pdl-backup').onclick=exportBackup;
+        document.getElementById('pdl-backup').onclick=()=>lockedArchive(exportBackup);
         document.getElementById('pdl-import').onclick=()=>{if(!STATE.isRunning&&!destinationLock&&!galleryBusy&&!drivePairBusy)document.getElementById('pdl-import-file').click();};
-        document.getElementById('pdl-import-file').onchange=async e=>{try{if(STATE.isRunning||destinationLock||galleryBusy||drivePairBusy)return;const f=e.target.files[0];if(!f)return;importBackup(JSON.parse(await f.text()));addLog('Záloha sloučena. Obnov stránku pro načtení nastavení.','success');}catch(err){addLog('Import: '+err.message,'error');}finally{e.target.value='';}};
+        document.getElementById('pdl-import-file').onchange=async e=>{try{if(STATE.isRunning||destinationLock||galleryBusy||drivePairBusy)return;const f=e.target.files[0];if(!f)return;await lockedArchive(async()=>{importBackup(JSON.parse(await f.text()));applyProfileControls();addLog('Záloha sloučena.','success');});}catch(err){addLog('Import: '+err.message,'error');}finally{e.target.value='';}};
         startBtn.disabled=true;
         configureCompact();
-        document.getElementById('pdl-gallery-now').onclick=requestGalleryNow;
+        document.getElementById('pdl-gallery-now').onclick=()=>STATE.isRunning?requestGalleryNow():lockedArchive(requestGalleryNow);
         document.getElementById('pdl-log-open').onclick=openFullLog;
         document.getElementById('pdl-log-copy').onclick=copyFullLog;
         restoreRoot().finally(()=>{if(!STATE.isRunning)startBtn.disabled=false;});
+        let lastLocation=location.href;setInterval(()=>{if(location.href===lastLocation)return;lastLocation=location.href;if(STATE.isRunning){addLog('Změna stránky během archivace; zastavuji, aby se nesmíchali autoři.','warn');stopScraping();return;}if(destinationLock||galleryBusy)return;getCreatorInfo();applyProfileControls();configureCompact();},800);
         startBtn.addEventListener('click', () => {
             if (!STATE.isRunning) {
                 if(drivePairBusy||galleryBusy||destinationLock)return;
                 startBtn.disabled=true;
                 startScraping().catch(err=>{
                     STATE.stats.errors++;addLog(err.message,'error');
-                    if(STATE.isRunning)finishScraping();
-                    else{startBtn.disabled=false;updateHUDStatus('Nelze spustit – zkontroluj log a cílovou složku.');}
+                    startBtn.disabled=false;updateHUDStatus('Nelze spustit – zkontroluj log a cílovou složku.');
                 });
             } else if (STATE.isPaused) {
                 resumeScraping();
@@ -1329,10 +1722,10 @@
         }
     }
 
-    const sessionLog=['[Systém] Skript připraven (v2.4.1).'];
+    const sessionLog=['[Systém] Skript připraven (v2.5.0).'];
     function addLog(msg,type='info'){
-        const text='['+new Date().toLocaleTimeString()+'] '+String(msg);
-        sessionLog.push(text);
+        const text='['+new Date().toLocaleTimeString()+'] '+redactLog(msg);
+        sessionLog.push(text);if(sessionLog.length>30000)sessionLog.splice(0,1000);
         const box=document.getElementById('pdl-logs');
         if(box){
             const follow=box.scrollHeight-box.scrollTop-box.clientHeight<25;
@@ -1394,8 +1787,8 @@
         if(msg)parts.push(String(msg).replace(/https?:\/\/[^\s]+/g,'[URL]').slice(0,130));
         return (parts.join(' / ')||fallback).replace(/https?:\/\/[^\s]+/g,'[URL]');
     }
-    async function saveArchiveText(content,subpath,mime='text/html'){
-        try{return await saveArchiveBlob(new Blob([content],{type:mime}),subpath,true);}
+    async function saveArchiveText(content,subpath,mime='text/html',allowStopped=false){
+        try{return await saveArchiveBlob(new Blob([content],{type:mime}),subpath,allowStopped);}
         catch(e){addLog(e.message,'error');return {ok:false,error:e.message};}
     }
 
@@ -1445,9 +1838,8 @@
         const add=(raw,title,date='')=>{
             const parsed=postURL(raw);
             if(!parsed)return;
-            const old=unique.get(parsed.id);
-            if(!old)unique.set(parsed.id,{...parsed,title:title||'',date:date||''});
-            else {if(!old.title&&title)old.title=title;if(!old.date&&date)old.date=date;}
+            const p={...parsed,title:title||'',date:date||'',publishedAt:normalizedDate(date)};
+            const old=unique.get(parsed.id);unique.set(parsed.id,{...old,...p,title:p.title||old?.title||'',date:p.date||old?.date||'',publishedAt:p.publishedAt||old?.publishedAt||''});
         };
         const cards=Array.from(doc.querySelectorAll('[data-tag="post-card"]'));
         for(const card of cards){
@@ -1456,7 +1848,7 @@
             const date=card.querySelector('[data-tag="post-published-at"]');
             const dateLink=date?.matches?.('a[href]')?date:date?.querySelector('a[href]');
             const href=titleLink?.getAttribute('href')||dateLink?.getAttribute('href');
-            if(href)add(href,title?.textContent.trim(),date?.textContent.trim());
+            if(href){const dt=date?.getAttribute('datetime')||date?.querySelector('time[datetime]')?.getAttribute('datetime')||card.querySelector('time[datetime]')?.getAttribute('datetime')||date?.textContent.trim();add(href,title?.textContent.trim(),dt);}
         }
         // Older layouts: use title/date links, then post links only if no primary cards exist.
         if(!unique.size){
@@ -1533,7 +1925,7 @@
             if(parsed.id!==String(item.id))continue;
             const campaign=item.relationships?.campaign?.data?.id;
             if(campaign&&String(campaign)!==String(campaignId))throw new Error('Index patří jinému autorovi');
-            posts.push({...parsed,title:a.title,date:typeof a.published_at==='string'?a.published_at.slice(0,10):''});
+            const publishedAt=normalizedDate(a.published_at);posts.push({...parsed,title:a.title,date:publishedAt.slice(0,10),publishedAt});
         }
         if(payload.data.length&&!posts.length)throw new Error('Index neobsahuje nadpisy příspěvků');
         let next=payload.links?.next;
@@ -1554,9 +1946,8 @@
         return {posts,next:next||null};
     }
     async function fetchIndexPage(url,campaignId){
-        const res=await fetch(url,{credentials:'include',headers:{Accept:'application/json'},signal:AbortSignal.timeout(20000)});
-        if(!res.ok)throw new Error('HTTP '+res.status);
-        return parseIndexPage(await res.json(),url,campaignId);
+        const res=await controlledFetch(url,{credentials:'include',headers:{Accept:'application/json'},pdlResponse:'json'},30000);
+        return parseIndexPage(res.body,url,campaignId);
     }
     function renderLightIndex(posts){
         let section=document.getElementById('pdl-light-index');
@@ -1579,47 +1970,39 @@
         list.append(fragment);
         section.querySelector('#pdl-light-count').textContent=lightFeed.posts.size+' nalezených · pouze nadpisy a datumy; detail se načítá při archivaci.';
     }
-    async function openLightFeed(){
-        if(!settings.compactList||!isPostListing()||location.search)return false;
+    async function openLightFeed(force=false){
+        if((!force&&!settings.compactList)||!isPostListing()||location.search)return false;
         const id=creatorCampaignId();
-        if(!id){addLog('Odlehčený index: ID autora nenalezeno, použiji kompaktní zobrazení Patreonu.','warn');return false;}
+        if(!id){addLog('Odlehčený index: ID autora nenalezeno, použiji stránkování výpisu.','warn');return false;}
         try{
-            const visible=collectVisiblePosts(),url=apiURL(id);
-            const first=await fetchIndexPage(url,id);
+            const visible=collectVisiblePosts(),url=apiURL(id),first=await fetchIndexPage(url,id);
             if(STATE.shouldStop)return false;
             if(!first.posts.length||(visible.length&&!first.posts.some(p=>visible.some(v=>v.id===p.id))))throw new Error('Index neodpovídá otevřenému výpisu');
             if(!first.next&&visible.length>first.posts.length)throw new Error('Index neobsahuje všechny načtené položky');
             lightFeed={active:true,campaignId:id,posts:new Map(),next:first.next,seen:new Set([url]),rendered:new Set(),emptyPages:0};
-            for(const p of [...first.posts,...visible])if(!lightFeed.posts.has(p.id))lightFeed.posts.set(p.id,p);
-            renderLightIndex([...lightFeed.posts.values()]);
-            addLog('Odlehčený index aktivní: další stránky bez obrázků a komentářů.','success');
-            return true;
-        }catch(e){addLog('Odlehčený index se nepodařilo načíst ('+e.message+'). Použiji běžné načítání se skrytými těžkými bloky.','warn');return false;}
+            for(const p of mergePending(visible,first.posts))lightFeed.posts.set(p.id,p);
+            if(settings.compactList)renderLightIndex([...lightFeed.posts.values()]);
+            addLog('Odlehčený index aktivní – načítám jen názvy, ID a datumy.','success');return true;
+        }catch(e){if(isAbort(e))throw e;addLog('Odlehčený index nedostupný: '+e.message+'; použiji běžný výpis.','warn');return false;}
     }
     async function nextLightPage(){
-        if(!lightFeed?.active)return false;
-        if(!lightFeed.next)return false;
+        if(!lightFeed?.active||!lightFeed.next)return false;
         const url=lightFeed.next;
-        if(lightFeed.seen.has(url)){addLog('Opakovaný kurzor indexu – přecházím na běžný výpis.','warn');closeLightIndex();configureCompact();return await triggerLoadMore();}
-        try{
-            const page=await fetchIndexPage(url,lightFeed.campaignId);
-            if(STATE.shouldStop)return false;
-            lightFeed.seen.add(url);lightFeed.next=page.next;
-            const fresh=page.posts.filter(p=>!lightFeed.posts.has(p.id));
-            page.posts.forEach(p=>lightFeed.posts.set(p.id,p));renderLightIndex(fresh);
-            lightFeed.emptyPages=fresh.length?0:lightFeed.emptyPages+1;
-            if(lightFeed.emptyPages>=12&&page.next)throw new Error('Dvanáct stránek bez nových ID');
-            if(!fresh.length && page.next){addLog('Index: stránka obsahuje již známé příspěvky; pokračuji v historii.','info');}
-            return !!fresh.length||!!page.next;
-        }catch(e){
-            addLog('Index přerušen ('+e.message+'), pokračuji běžným výpisem.','warn');
-            closeLightIndex();configureCompact();return await triggerLoadMore();
-        }
+        if(lightFeed.seen.has(url))throw new Error('Opakovaný kurzor indexu');
+        const page=await fetchIndexPage(url,lightFeed.campaignId);
+        if(STATE.shouldStop)throw stopError();
+        lightFeed.seen.add(url);lightFeed.next=page.next;
+        const fresh=page.posts.filter(p=>!lightFeed.posts.has(p.id));
+        for(const p of mergePending([...lightFeed.posts.values()],page.posts))lightFeed.posts.set(p.id,p);
+        if(settings.compactList)renderLightIndex(fresh);
+        lightFeed.emptyPages=fresh.length?0:lightFeed.emptyPages+1;
+        if(lightFeed.emptyPages>=12&&page.next)throw new Error('Dvanáct stránek bez nových ID');
+        return !!fresh.length||!!page.next;
     }
     function getUniquePostsFromPage(){
         if(isPostDetail()){
             const p=postURL(location.href||location.origin+location.pathname);
-            return [{...p,title:document.querySelector('[data-tag="post-title"]')?.textContent.trim()||document.title,date:''}];
+            return [{...p,title:document.querySelector('[data-tag="post-title"]')?.textContent.trim()||document.title,date:'',publishedAt:publishedFromDoc(document)}];
         }
         if(lightFeed?.active)return markVariants([...lightFeed.posts.values()]);
         return collectVisiblePosts();
@@ -1628,18 +2011,35 @@
     // =========================================================================
     // 6. HLAVNÍ CYKLUS STAHOVÁNÍ
     // =========================================================================
-    let lastGalleryAt=0,lastGalleryFinished=-1,galleryRequested=false,galleryBusy=false;
+    let lastGalleryAt=0,lastGalleryFinished=-1,lastCatalogAt=0,lastCatalogFinished=-1,galleryRequested=false,galleryBusy=false;
+    function putQueue(scope,posts,{replace=false}={}){
+        scope.pending=mergePending(replace?[]:scope.pending,posts);scope.catalogDirty=true;persistArchive();
+    }
+    function showFailureQueue(){
+        const current=freshArchive(),scope=current.scopes[archiveTarget()+'|'+STATE.creatorName+'|'+STATE.baseFolder];
+        const failures=Object.values(scope?.failures||{}),pending=scope?.pending||[];
+        const report=redactLog(['Fronta: '+pending.length+' příspěvků','Chyby: '+failures.length,...failures.map(f=>'['+f.status+'] '+(f.title||f.postId)+' / '+(f.name||f.kind)+' – '+f.error),...pending.map(p=>'Čeká: '+(p.publishedAt||'datum neznámé')+' '+(p.title||p.id))].join('\n'));
+        let panel=document.getElementById('pdl-failure-panel');if(panel)panel.remove();
+        panel=document.createElement('section');panel.id='pdl-failure-panel';panel.style.cssText='position:fixed;inset:10vh 10vw;z-index:100000001;background:#141518;color:#eee;border:1px solid #444;border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:8px';
+        const title=document.createElement('strong');title.textContent='Fronta a neúspěšné soubory';
+        const area=document.createElement('textarea');area.value=report;area.readOnly=true;area.style.cssText='flex:1;background:#0e0e11;color:#eee;padding:10px;font:12px monospace';
+        const buttons=document.createElement('div');buttons.className='pdl-actions';
+        for(const [label,fn] of [['Kopírovat',()=>navigator.clipboard.writeText(report).catch(()=>{area.select();document.execCommand('copy');})],['Opakovat chyby',()=>{if(!STATE.isRunning){settings.mode='failed';saveSettings();applyProfileControls();panel.remove();}}],['Zavřít',()=>panel.remove()]]){const btn=document.createElement('button');btn.className='pdl-btn pdl-btn-secondary';btn.textContent=label;btn.onclick=fn;buttons.append(btn);}
+        panel.append(title,area,buttons);document.body.append(panel);
+    }
     async function saveGalleryCheckpoint(force=false){
-        if(galleryBusy||!activeScope||!STATE.galleryCatalog.length)return;
-        if(!force&&!galleryRequested&&!settings.generateGallery)return;
+        if(galleryBusy||!activeScope)return;
         const now=Date.now(),interval=Math.min(100,Math.max(1,Number(settings.galleryEvery)||25));
-        if(!force&&!galleryRequested&&lastGalleryAt&&run.finished-lastGalleryFinished<interval&&now-lastGalleryAt<300000)return;
-        galleryBusy=true;galleryRequested=false;
+        const catalogDue=force||activeScope.catalogDirty&&(!lastCatalogAt||run.finished-lastCatalogFinished>=interval||now-lastCatalogAt>=300000);
+        const galleryDue=(settings.generateGallery||galleryRequested)&&STATE.galleryCatalog.length&&(force||galleryRequested||!lastGalleryAt||run.finished-lastGalleryFinished>=interval||now-lastGalleryAt>=300000);
+        if(!catalogDue&&!galleryDue)return;
+        galleryBusy=true;
         try{
-            if(!await generateAndSaveGallery()){addLog('Uložení galerie přerušeno; katalog v prohlížeči zůstává.','warn');return;}
-            lastGalleryAt=Date.now();lastGalleryFinished=run.finished;
-            addLog('Galerie uložena: '+STATE.galleryCatalog.length+' příspěvků ('+STATE.baseFolder+'/gallery.html).','success');
-        }catch(e){STATE.stats.errors++;lastGalleryAt=Date.now();lastGalleryFinished=run.finished;addLog('Galerie: '+e.message,'error');}
+            if(catalogDue){if(!await saveCatalogCheckpoint(activeScope,force,!driveEnabled()&&STATE.shouldStop))return;lastCatalogAt=Date.now();lastCatalogFinished=run.finished;}
+            if(galleryDue&&!STATE.shouldStop){
+                if(await generateAndSaveGallery()){lastGalleryAt=Date.now();lastGalleryFinished=run.finished;galleryRequested=false;addLog('Galerie uložena: '+STATE.galleryCatalog.length+' příspěvků.','success');}
+            }
+        }catch(e){STATE.stats.errors++;addLog('Katalog / galerie: '+e.message,'error');}
         finally{galleryBusy=false;}
     }
     async function requestGalleryNow(){
@@ -1647,154 +2047,199 @@
         if(galleryBusy||drivePairBusy||destinationLock)return;
         destinationLock=true;
         try{
-            getCreatorInfo();
-            if(!validPath(STATE.baseFolder))throw new Error('Neplatná cílová složka');
-            if(driveEnabled())await assertDriveReady();
-            else await assertLocalReady(STATE.baseFolder);
+            STATE.shouldStop=false;getCreatorInfo();
+            if(!STATE.creatorName||!validPath(STATE.baseFolder))throw new Error('Neplatná cílová složka nebo autor.');
+            if(driveEnabled())await assertDriveReady();else await assertLocalReady(STATE.baseFolder);
             activeScope=scopeFor(STATE.creatorName,STATE.baseFolder);
-            if(!driveEnabled())migrateCatalog(activeScope,GM_getValue('patreon_catalog_'+STATE.creatorName+'_'+STATE.baseFolder,[]));
-            if(driveEnabled()||rootHandle){await readScopeCatalog(activeScope);await auditScope(activeScope);}
+            await readScopeCatalog(activeScope);await auditScope(activeScope);
             STATE.galleryCatalog=Object.values(activeScope.posts).map(p=>p.record).filter(Boolean);
-            if(!STATE.galleryCatalog.length){addLog('Zatím není co uložit do galerie.','warn');return;}
-            await saveGalleryCheckpoint(true);
+            galleryRequested=true;await saveGalleryCheckpoint(true);
         }catch(e){addLog('Galerie: '+e.message,'error');}
         finally{destinationLock=false;}
     }
-
-    async function startScraping() {
-        if(STATE.isRunning)return;
-        if(galleryBusy||drivePairBusy||destinationLock)throw new Error('Počkej na dokončení ukládání galerie nebo párování.');
-        activeScope=null;activePost=null;
+    async function readPostMetadata(post){
+        try{
+            const r=await controlledFetch(post.url,{credentials:'include'},30000);
+            const doc=new DOMParser().parseFromString(r.body,'text/html');
+            const date=publishedFromDoc(doc,r.body);
+            return {...post,publishedAt:date||post.publishedAt,date:date?date.slice(0,10):post.date,title:post.title||doc.querySelector('[data-tag="post-title"],h1')?.textContent.trim()||''};
+        }catch(e){if(isAbort(e))throw e;return post;}
+    }
+    async function discoverQueue(scope){
+        const single=isPostDetail(),selected=settings.mode==='selected',failed=settings.mode==='failed';
+        let queue=[];
+        function merge(posts){queue=mergePending(queue,posts);run.known=queue.length;putQueue(scope,queue);updateHUDStatus('Načítám seznam: '+queue.length+' příspěvků',0);downloadMetrics();}
+        if(settings.mode==='current'&&!single)throw new Error('Otevři konkrétní příspěvek.');
+        if(selected){
+            for(const t of settings.selectedIds.split(/[\s,;]+/).filter(Boolean)){const id=/^\d+$/.test(t)?t:extractPostId(t);if(id)queue.push({id,url:postURL(t)?.url||'https://www.patreon.com/posts/'+id,title:''});}
+            if(!queue.length)throw new Error('Zadej alespoň jedno platné ID příspěvku.');
+        }else if(failed){
+            queue=mergePending(scope.pending,Object.values(scope.failures||{}).map(f=>({id:f.postId,url:f.url,title:f.title})));
+        }else if(single)queue=getUniquePostsFromPage();
+        else{
+            queue=mergePending(scope.pending,[]);
+            scope.discovery={complete:false,order:settings.order,at:new Date().toISOString(),source:'index'};putQueue(scope,queue);
+            closeLightIndex();configureCompact();
+            let index=false,complete=false;
+            try{
+                index=await openLightFeed(true);
+                if(index){
+                    merge(getUniquePostsFromPage());
+                    while(lightFeed.next){if(!await canContinue())throw stopError();await nextLightPage();merge(getUniquePostsFromPage());}
+                    complete=true;
+                }
+            }catch(e){if(isAbort(e))throw e;addLog('Index přerušen: '+e.message+'; doplním seznam z běžného výpisu.','warn');closeLightIndex();}
+            if(!complete){
+                closeLightIndex();configureCompact();merge(collectVisiblePosts());
+                let quiet=0,stagnant=0;const observed=new Set(collectVisiblePosts().map(p=>p.id));
+                for(let page=0;page<10000;page++){
+                    if(!await canContinue())throw stopError();
+                    const next=await triggerLoadMore();
+                    const visible=collectVisiblePosts(),fresh=visible.filter(p=>!observed.has(p.id));visible.forEach(p=>observed.add(p.id));merge(visible);
+                    if(next){quiet=0;stagnant=fresh.length?0:stagnant+1;if(stagnant>=4)throw new Error('Stránkování opakuje již známé karty; úplnost seznamu není ověřena.');}
+                    else if(++quiet>=2){
+                        const load=document.querySelector('[data-tag*="load-more"]:not([disabled]), [aria-label*="loading posts"], [aria-label*="loading more"]');
+                        if(load&&load.offsetParent!==null)throw new Error('Výpis se stále načítá nebo stránkování selhalo; úplné pořadí není ověřeno. Fronta zůstává uložena.');
+                        complete=true;break;
+                    }
+                }
+                if(!complete)throw new Error('Dosažen bezpečnostní limit stránkování. Fronta byla uložena; pokračuj po kontrole.');
+                addLog('Výpis ukončen po dvou kontrolách bez dalších položek. Úplnost DOM závisí na zobrazení Patreonu.','info');
+            }
+            scope.discovery={complete:true,order:settings.order,source:index?'index/DOM':'DOM',at:new Date().toISOString()};
+        }
+        queue=mergePending([],queue);run.known=queue.length;
+        // Publication dates from a previous verified record may eliminate repeated metadata requests.
+        for(let i=0;i<queue.length;i++){
+            if(!await canContinue())throw stopError();
+            const p=queue[i],record=scope.posts[p.id]?.record;
+            if(!p.publishedAt)p.publishedAt=normalizedDate(record?.publishedAt||record?.dateIso);
+            if((!p.publishedAt||p.publishedAt.length===10)&&queue.length>1){
+                updateHUDStatus('Ověřuji datumy: '+(i+1)+' / '+queue.length,0);
+                queue[i]=await readPostMetadata(p);
+                if(i%20===0)putQueue(scope,queue);
+                await waitCancelable(250);
+            }
+        }
+        queue=orderPosts(markVariants(queue),settings.order);
+        const unknown=queue.filter(p=>!p.publishedAt).length;
+        if(unknown)addLog(unknown+' příspěvků nemá ověřitelné datum; budou zpracovány až za datovanými položkami.','warn');
+        const dayOnly=queue.filter(p=>p.publishedAt?.length===10).length;if(dayOnly)addLog(dayOnly+' příspěvků má pouze den publikace; shody dne řadím stabilně podle ID.','warn');
+        // Persist the complete snapshot without dropping unrelated pending IDs.
+        putQueue(scope,queue);
+        addLog('Fronta sestavena: '+queue.length+' příspěvků, '+(settings.order==='oldest'?'od nejstaršího':'od nejnovějšího')+'.','success');
+        return queue;
+    }
+    async function startScraping(){
+        if(STATE.isRunning||galleryBusy||drivePairBusy||destinationLock||rootRestoring)return;
+        let acquired=false,syncTimer=null;
         destinationLock=true;
         try{
-        getCreatorInfo();
-        if(!validPath(STATE.baseFolder))throw new Error('Zadej relativní složku bez .. a bez písmene disku.');
-        if(settings.dateFrom&&settings.dateTo&&settings.dateFrom>settings.dateTo)throw new Error('Datum od musí být před datem do.');
-        if(driveEnabled())await assertDriveReady();
-        else{
-            await assertLocalReady(STATE.baseFolder);
-            addLog('Archiv ukládám do '+rootHandle.name+'/'+STATE.baseFolder+' (přímý zápis, automatické podsložky).','info');
-        }
-        STATE.isRunning=true;STATE.isPaused=false;STATE.shouldStop=false;
-        document.getElementById('pdl-btn-stop').disabled=false;
-        }finally{destinationLock=false;}
-        STATE.initialDownloadedIds=loadDownloadedHistory();STATE.processedInCurrentSession.clear();
-        Object.keys(STATE.stats).forEach(k=>STATE.stats[k]=0);
-        Object.keys(run).forEach(k=>run[k]=k==='sizeUnknown'?false:0);run.started=Date.now();
-        lastGalleryAt=0;lastGalleryFinished=-1;galleryRequested=false;
-        activeScope=scopeFor(STATE.creatorName,STATE.baseFolder);
-        if(!driveEnabled())migrateCatalog(activeScope,GM_getValue('patreon_catalog_'+STATE.creatorName+'_'+STATE.baseFolder,[]));
-        if(driveEnabled()||rootHandle){try{await readScopeCatalog(activeScope);await auditScope(activeScope);}catch(e){activeScope=null;if(STATE.shouldStop){await finishScraping();return;}throw e;}}
-        STATE.galleryCatalog=Object.values(activeScope.posts).map(p=>p.record).filter(Boolean);
-        const queue=new Map();
-        const single=isPostDetail();
-        if(settings.mode==='current'&&!single) {addLog('Otevři konkrétní příspěvek.','warn');await finishScraping();return;}
-        if(settings.mode==='selected'){
-            for(const t of settings.selectedIds.split(/[\s,;]+/).filter(Boolean)){
-                const id=/^\d+$/.test(t)?t:extractPostId(t);
-                if(id)queue.set(id,{id,url:postURL(t)?.url||'https://www.patreon.com/posts/'+id,title:''});
-            }
-            if(!queue.size){addLog('Zadej alespoň jedno platné ID příspěvku.','warn');await finishScraping();return;}
-        }else{
-            for(const p of activeScope.pending||[]) if(!single&&extractPostId(p.url)===String(p.id))queue.set(p.id,p);
-        }
-        document.getElementById('pdl-btn-start').disabled=true;
-        document.getElementById('pdl-btn-pause').disabled=false;
-        document.getElementById('pdl-btn-stop').disabled=false;
-        document.querySelectorAll('#patreon-dl-hud input,#patreon-dl-hud select,#patreon-dl-hud textarea,#pdl-pick-root,#pdl-clear-root,#pdl-drive-pair,#pdl-drive-unpair,#pdl-import,#pdl-backup,#pdl-btn-reset-hist').forEach(el=>el.disabled=true);
-        const syncTimer=setInterval(downloadMetrics,1000);
-        try{
-            let more=true;
-            if(settings.mode!=='selected'&&!single&&settings.compactList){
-                // Leave a previously completed feed visible, but start a clean pagination session.
-                closeLightIndex();configureCompact();
-                updateHUDStatus('Načítám odlehčený seznam…');
-                await openLightFeed();
-            }
-            while(more&&!STATE.shouldStop){
-                if(settings.mode!=='selected')for(const p of getUniquePostsFromPage())queue.set(p.id,p);
-                markVariants([...queue.values()]);
-                run.known=queue.size;updateHUDStats();
-                addLog('Nalezeno '+run.known+' unikátních příspěvků; zpracováno '+run.finished+'.','info');
-                // queue saved before transfer, and each individual file is checkpointed.
-                activeScope.pending=[...new Map([...(activeScope.pending||[]),...[...queue.values()].filter(p=>!STATE.processedInCurrentSession.has(p.id))].map(p=>[p.id,p])).values()];
-                persistArchive();
-                for(const post of queue.values()){
-                    if(!await canContinue())break;
-                    if(STATE.processedInCurrentSession.has(post.id))continue;
-                    STATE.processedInCurrentSession.add(post.id);
-                    const entry=activeScope.posts[post.id];
-                    if(post.skipSmall){STATE.stats.skippedSmallVariants++;activeScope.pending=activeScope.pending.filter(p=>p.id!==post.id);}
-                    else if(settings.mode==='new'&&entry?.complete){
-                        STATE.stats.skippedDuplicates++;activeScope.pending=activeScope.pending.filter(p=>p.id!==post.id);
-                    }else{
-                        STATE.stats.newPosts++;
-                        try{
-                            let result=await processPost(post.url,post.id);
-                            if(result===false&&!STATE.shouldStop&&settings.mode!=='all'&&settings.retries>0){addLog('Obnovuji detail příspěvku a zkouším zbývající soubory.','warn');run.retries++;await sleep(1500);result=await processPost(post.url,post.id);}
-                            if(result===true||result==='filtered'){
-                                if(result===true)saveToDownloadedHistory(post.id);
-                                activeScope.pending=activeScope.pending.filter(p=>p.id!==post.id);
-                            }else addLog('Nedokončený příspěvek zůstává ve frontě.','warn');
-                        }catch(e){STATE.stats.errors++;addLog('Post '+post.id+': '+e.message,'error');}
-                        await sleep(Math.max(0,settings.delayBetweenPosts)*1000);
+            await acquireArchiveLock();acquired=true;
+            activeScope=null;activePost=null;activePostId='';activePriorRecord=null;
+            getCreatorInfo();
+            if(!STATE.creatorName||!validPath(STATE.baseFolder))throw new Error('Otevři konkrétního autora a zadej platnou relativní složku.');
+            if(settings.dateFrom&&settings.dateTo&&settings.dateFrom>settings.dateTo)throw new Error('Datum od musí být před datem do.');
+            if(driveEnabled())await assertDriveReady();else await assertLocalReady(STATE.baseFolder);
+            STATE.isRunning=true;STATE.isPaused=false;STATE.shouldStop=false;runAbort=new AbortController();externalApproved=null;nextNetworkAt=0;
+            destinationLock=false;
+            STATE.processedInCurrentSession.clear();Object.keys(STATE.stats).forEach(k=>STATE.stats[k]=0);
+            Object.keys(run).forEach(k=>run[k]=k==='sizeUnknown'?false:k==='phase'?'audit':0);run.started=Date.now();
+            lastGalleryAt=0;lastGalleryFinished=-1;lastCatalogAt=0;lastCatalogFinished=-1;galleryRequested=false;
+            document.getElementById('pdl-btn-start').disabled=true;document.getElementById('pdl-btn-pause').disabled=false;document.getElementById('pdl-btn-stop').disabled=false;
+            document.querySelectorAll('#patreon-dl-hud input,#patreon-dl-hud select,#patreon-dl-hud textarea,#pdl-pick-root,#pdl-clear-root,#pdl-drive-pair,#pdl-drive-unpair,#pdl-import,#pdl-backup,#pdl-btn-reset-hist').forEach(el=>el.disabled=true);
+            syncTimer=setInterval(downloadMetrics,1000);
+            activeScope=scopeFor(STATE.creatorName,STATE.baseFolder);
+            if(!driveEnabled()&&GM_getValue(LEGACY_ROOT_KEY,'')===rootId)migrateCatalog(activeScope,GM_getValue('patreon_catalog_'+STATE.creatorName+'_'+STATE.baseFolder,[]));
+            updateHUDStatus('Kontroluji archiv…',0);
+            await readScopeCatalog(activeScope);await auditScope(activeScope);
+            if(STATE.shouldStop)return;
+            STATE.galleryCatalog=Object.values(activeScope.posts).map(p=>p.record).filter(Boolean);
+            run.phase='discovery';const queue=await discoverQueue(activeScope);
+            if(STATE.shouldStop)return;
+            run.known=queue.length;
+            if(!queue.length){addLog('Žádné odpovídající příspěvky ve frontě.','info');return;}
+            await saveGalleryCheckpoint(false);
+            run.phase='transfer';run.transferStarted=Date.now();run.transferBaseline=run.bytes;run.pausedMs=0;run.pausedAt=STATE.isPaused?Date.now():0;
+            for(const post of queue){
+                if(!await canContinue())break;
+                if(STATE.processedInCurrentSession.has(post.id))continue;
+                STATE.processedInCurrentSession.add(post.id);activePostId=post.id;activePost=null;activePriorRecord=null;
+                const entry=activeScope.posts[post.id];
+                let remove=false;
+                if(post.skipSmall){STATE.stats.skippedSmallVariants++;run.skipped++;remove=true;}
+                else if(settings.mode==='new'&&completeForSettings(entry)){STATE.stats.skippedDuplicates++;run.skipped++;remove=true;}
+                else{
+                    STATE.stats.newPosts++;
+                    try{
+                        let result=await processPost(post.url,post.id,post);
+                        if(result===false&&!STATE.shouldStop&&(settings.retries>0||Object.values(activeScope.failures).some(f=>f.postId===String(post.id)&&[403,404,410].includes(f.httpStatus)))){addLog('Obnovuji detail a podepsané odkazy zbývajících souborů.','warn');await retryWait(null,0);result=await processPost(post.url,post.id,post,true);}
+                        if(result===true){run.completed++;saveToDownloadedHistory(post.id);remove=true;}
+                        else if(result==='filtered'){run.skipped++;remove=true;}
+                        else if(!STATE.shouldStop){run.failed++;addLog('Nedokončený příspěvek zůstává ve frontě.','warn');}
+                    }catch(e){
+                        if(isAbort(e))break;
+                        const status=classifyError(e);run.failed++;STATE.stats.errors++;
+                        const current=activeScope.posts[post.id]||={files:{},complete:false};
+                        current.record||={id:post.id,url:post.url,title:post.title||'Příspěvek '+post.id,publishedAt:post.publishedAt||'',dateIso:(post.publishedAt||'').slice(0,10),date:(post.publishedAt||'').slice(0,10),tags:[],images:[],attachments:[],htmlPostPath:'',commentsText:''};
+                        current.status=status;current.complete=false;current.lastError=redactLog(e.message);current.updatedAt=new Date().toISOString();
+                        safePostFailure(activeScope,post,'detail','post',e,status);
+                        if(['locked','unavailable'].includes(status))remove=true;
+                        addLog('Post '+post.id+' ['+status+']: '+e.message,'error');
+                        if(status==='auth'||status==='rate_limited'){addLog('Synchronizace zastavena; nejprve obnov přihlášení nebo vyčkej na server.','warn');STATE.shouldStop=true;}
                     }
-                    persistArchive();run.finished++;
-                    if(!STATE.shouldStop)await saveGalleryCheckpoint();
-                    updateHUDStats();updateHUDStatus('Zpracováno '+run.finished+' / '+run.known,run.known?100*run.finished/run.known:0);
                 }
-                if(single||settings.mode==='selected'||STATE.shouldStop)break;
-                updateHUDStatus('Načítám další příspěvky…');
-                more=await triggerLoadMore();
+                if(remove)activeScope.pending=activeScope.pending.filter(p=>p.id!==post.id);
+                activeScope.catalogDirty=true;persistArchive();run.finished++;
+                if(!STATE.shouldStop)await saveGalleryCheckpoint();
+                updateHUDStats();updateHUDStatus('Zpracováno '+run.finished+' / '+run.known,run.known?100*run.finished/run.known:0);
+                if(!STATE.shouldStop)await waitCancelable(Math.max(.5,settings.delayBetweenPosts)*1000);
             }
-        if(!run.known&&!STATE.shouldStop){
-                STATE.stats.errors++;
-                addLog('Nenalezen žádný příspěvek. Otevři výpis autora (/posts) nebo detail příspěvku. Pokud se karty ještě načítají, spusť znovu.','error');
+        }catch(e){
+            if(!STATE.isRunning)throw e;
+            if(!isAbort(e)){STATE.stats.errors++;addLog(e.message,'error');STATE.shouldStop=true;}
+        }finally{
+            destinationLock=false;clearInterval(syncTimer);
+            try{if(STATE.isRunning)await finishScraping();}finally{if(acquired)releaseArchiveLock();}
+        }
+    }
+    function pauseScraping(){
+        STATE.isPaused=true;run.pausedAt=Date.now();
+        document.getElementById('pdl-btn-start').disabled=false;document.getElementById('pdl-btn-pause').disabled=true;
+        updateHUDStatus('Pozastaveno');addLog('Stahování pozastaveno.','warn');
+    }
+    function resumeScraping(){
+        STATE.isPaused=false;if(run.pausedAt){run.pausedMs+=Date.now()-run.pausedAt;run.pausedAt=0;}
+        document.getElementById('pdl-btn-start').disabled=true;document.getElementById('pdl-btn-pause').disabled=false;
+        updateHUDStatus('Pokračuji…');addLog('Stahování obnoveno.','info');
+    }
+    function stopScraping(){
+        STATE.shouldStop=true;STATE.isPaused=false;runAbort?.abort();
+        for(const ctrl of pendingFetches)ctrl.abort();
+        try{activeRequest?.abort?.();}catch{}
+        updateHUDStatus('Zastavuji proces…');addLog('Zastavování, evidence souborů zůstane uložena.','warn');
+    }
+    async function finishScraping(){
+        try{
+            if(activeScope){
+                persistArchive();
+                if(!STATE.shouldStop)await saveGalleryCheckpoint(true);
+                else if(!driveEnabled()&&rootHandle&&activeScope.catalogDirty)await saveCatalogCheckpoint(activeScope,true,true);
             }
-        }finally{clearInterval(syncTimer);await finishScraping();}
-    }
-
-    function pauseScraping() {
-        STATE.isPaused = true;
-        document.getElementById('pdl-btn-start').disabled = false;
-        document.getElementById('pdl-btn-pause').disabled = true;
-        updateHUDStatus('Stahování pozastaveno');
-        addLog('Stahování pozastaveno uživatelem.', 'warn');
-    }
-
-    function resumeScraping() {
-        STATE.isPaused = false;
-        document.getElementById('pdl-btn-start').disabled = true;
-        document.getElementById('pdl-btn-pause').disabled = false;
-        updateHUDStatus('Pokračuji ve stahování...');
-        addLog('Stahování obnoveno.', 'info');
-    }
-
-    function stopScraping() {
-        STATE.shouldStop = true;
-        STATE.isPaused = false;
-        try {activeRequest?.abort?.();} catch {}
-        updateHUDStatus('Zastavuji proces...');
-        addLog('Zastavování stahování...', 'warn');
-    }
-
-    async function finishScraping() {
-        try {
-            if(activeScope){persistArchive();if(!STATE.shouldStop&&(settings.generateGallery||galleryRequested)&&STATE.galleryCatalog.length&&lastGalleryFinished!==run.finished)await saveGalleryCheckpoint(true);}
-        }catch(e){STATE.stats.errors++;addLog('Galerie: '+e.message,'error');}
+        }catch(e){STATE.stats.errors++;addLog('Závěrečný katalog: '+e.message,'error');}
         finally{
-            STATE.isRunning=false;
+            STATE.isRunning=false;STATE.isPaused=false;runAbort=null;activeRequest=null;
             document.querySelectorAll('#patreon-dl-hud input,#patreon-dl-hud select,#patreon-dl-hud textarea,#pdl-pick-root,#pdl-clear-root,#pdl-drive-pair,#pdl-drive-unpair,#pdl-import,#pdl-backup,#pdl-btn-reset-hist').forEach(el=>el.disabled=false);
-            document.getElementById('pdl-btn-start').disabled=false;
-            document.getElementById('pdl-btn-pause').disabled=true;
-            document.getElementById('pdl-btn-stop').disabled=true;
-            updateHUDStatus(STATE.shouldStop?'Zastaveno – fronta uložena':!run.known?'Nenalezen žádný příspěvek':(activeScope?.pending?.length||STATE.stats.errors)?'Dokončeno – chyby pokusů: '+STATE.stats.errors+', zbývá: '+(activeScope?.pending?.length||0):'Hotovo!',STATE.shouldStop?null:100);
-            addLog('Zpracováno '+run.finished+'; převzato '+run.reused+'; změněno '+run.updated+'; chyby '+STATE.stats.errors,STATE.stats.errors?'warn':'success');
+            document.getElementById('pdl-btn-start').disabled=false;document.getElementById('pdl-btn-pause').disabled=true;document.getElementById('pdl-btn-stop').disabled=true;
+            const pending=activeScope?.pending?.length||0,errors=Object.keys(activeScope?.failures||{}).length;
+            updateHUDStatus(STATE.shouldStop?'Zastaveno – fronta uložena':!run.known?'Fronta je prázdná':(pending||errors||STATE.stats.errors)?'Dokončeno s výhradami – čeká '+pending+', chyby '+errors:'Hotovo!',STATE.shouldStop?null:run.known?100:0);
+            addLog('Dokončeno '+run.completed+'; přeskočeno '+run.skipped+'; nedokončeno '+run.failed+'; čeká '+pending+'; evidované chyby '+errors,errors||STATE.stats.errors?'warn':'success');
+            run.phase='idle';downloadMetrics();
         }
     }
 
     // =========================================================================
-    // 7. SPOLEHLIVÉ NAČÍTÁNÍ DALŠÍCH STRÁNEK (LOAD MORE & INFINITE SCROLL)
+    // 7. Načítání dalších stránek (DOM fallback)
     // =========================================================================
     async function triggerLoadMore() {
         if(lightFeed?.active)return nextLightPage();
@@ -1836,9 +2281,9 @@
 
         for (let t = 1; t <= 20; t++) {
             if(STATE.shouldStop)return false;
-            await sleep(500);
+            await waitCancelable(500);
             const current=collectVisiblePosts();
-            const added=current.filter(p=>!startIds.has(p.id)&&!STATE.processedInCurrentSession.has(p.id)).length;
+            const added=current.filter(p=>!startIds.has(p.id)).length;
             if (added>0) {
                 addLog(`Načteno dalších ${added} postů (aktuálně na stránce: ${current.length}).`, 'success');
                 return true;
@@ -1855,7 +2300,7 @@
     // =========================================================================
     // 8. EXTRAKCE KOMENTÁŘŮ (JSON DATA + REST API + DOM)
     // =========================================================================
-    async function extractPostComments(postId, htmlText, doc) {
+    function fallbackPostComments(postId, htmlText, doc) {
         const comments = [];
         const seenBodies = new Set();
 
@@ -1887,8 +2332,8 @@
                     body = decodeURIComponent(JSON.parse(`"${bodyMatch[1]}"`));
                 } catch (e) {}
 
-                if (!body || seenBodies.has(body)) continue;
-                seenBodies.add(body);
+                if(!body||seenBodies.has(cMatch[1]))continue;
+                seenBodies.add(cMatch[1]);
 
                 const uidMatch = rels.match(/\\"commenter\\":\{.*?\\"id\\":\\"(\d+)\\"/);
                 const uid = uidMatch ? uidMatch[1] : null;
@@ -1896,7 +2341,7 @@
                 const author = (uid && usersMap[uid]) ? usersMap[uid].name : 'Uživatel';
                 const avatar = (uid && usersMap[uid]) ? usersMap[uid].avatar : '';
 
-                comments.push({ author, body, avatar });
+                comments.push({id:cMatch[1],author,body,avatar});
             }
         }
 
@@ -1907,54 +2352,57 @@
                 const bodyEl = row.querySelector('[data-tag="comment-body"] p, [data-tag="comment-body"]');
                 const body = bodyEl ? bodyEl.textContent.trim() : '';
                 const avatar = row.querySelector('[data-tag="comment-avatar-wrapper"] img, img')?.src || '';
-                if (body && !seenBodies.has(body)) {
-                    seenBodies.add(body);
-                    comments.push({ author, body, avatar });
+                const key=row.getAttribute('data-comment-id')||author+'|'+body;
+                if(body&&!seenBodies.has(key)){
+                    seenBodies.add(key);
+                    if(!comments.some(c=>c.author===author&&c.body===body))comments.push({author,body,avatar});
                 }
             });
         }
 
-        if (comments.length === 0 && postId) {
-            try {
-                const apiUrl = `https://www.patreon.com/api/posts/${postId}/comments?include=commenter&page%5Bcount%5D=50`;
-                const apiRes = await fetch(apiUrl, { credentials: 'include' });
-                if (apiRes.ok) {
-                    const apiData = await apiRes.json();
-                    const includedUsers = {};
-                    if (apiData.included && Array.isArray(apiData.included)) {
-                        apiData.included.forEach(inc => {
-                            if (inc.type === 'user') {
-                                includedUsers[inc.id] = {
-                                    name: inc.attributes?.full_name || 'Uživatel',
-                                    avatar: inc.attributes?.image_url || ''
-                                };
-                            }
-                        });
-                    }
-                    if (apiData.data && Array.isArray(apiData.data)) {
-                        apiData.data.forEach(item => {
-                            if (item.type === 'comment' && item.attributes?.body) {
-                                const body = item.attributes.body;
-                                if (!seenBodies.has(body)) {
-                                    seenBodies.add(body);
-                                    const commenterId = item.relationships?.commenter?.data?.id;
-                                    const user = commenterId ? includedUsers[commenterId] : null;
-                                    comments.push({
-                                        author: user ? user.name : 'Uživatel',
-                                        body: body,
-                                        avatar: user ? user.avatar : ''
-                                    });
-                                }
-                            }
-                        });
-                    }
-                }
-            } catch (err) {
-                console.warn('API dotaz na komentáře selhal:', err);
-            }
-        }
-
         return comments;
+    }
+    function commentPageURL(raw,base,postId){
+        try{const u=new URL(raw,base);return u.origin==='https://www.patreon.com'&&u.pathname==='/api/posts/'+postId+'/comments'?u.href:null;}catch{return null;}
+    }
+    function parseCommentPage(payload,base,postId){
+        if(!Array.isArray(payload?.data))throw new Error('Neplatná odpověď komentářů.');
+        const users=new Map((payload.included||[]).filter(x=>x.type==='user').map(x=>[String(x.id),x.attributes||{}]));
+        const comments=new Map();
+        for(const item of [...payload.data,...(payload.included||[])]){
+            if(item?.type!=='comment'||!item.id||typeof item.attributes?.body!=='string')continue;
+            const user=users.get(String(item.relationships?.commenter?.data?.id))||{};
+            comments.set(String(item.id),{id:String(item.id),author:user.full_name||'Uživatel',body:item.attributes.body,date:normalizedDate(item.attributes.created_at),parentId:String(item.relationships?.parent?.data?.id||'')});
+        }
+        let next=payload.links?.next;if(next&&typeof next==='object')next=next.href;
+        if(!next){const cursor=payload.meta?.pagination?.cursors?.next??payload.meta?.pagination?.next_cursor;if(cursor){const u=new URL(base);u.searchParams.set('page[cursor]',String(cursor));next=u.href;}}
+        if(next&&!commentPageURL(next,base,postId))throw new Error('Neplatný kurzor komentářů.');
+        return {items:[...comments.values()],next:next?commentPageURL(next,base,postId):null};
+    }
+    async function extractPostComments(postId,htmlText,doc){
+        const map=new Map(),seen=new Set();let next='https://www.patreon.com/api/posts/'+postId+'/comments?include=commenter&page%5Bcount%5D=50',complete=false,reason='';
+        try{
+            for(let i=0;next&&i<500;i++){
+                if(seen.has(next))throw new Error('Opakovaný kurzor komentářů.');seen.add(next);
+                let result;
+                for(let attempt=0;attempt<=settings.retries;attempt++){
+                    try{result=await controlledFetch(next,{credentials:'include',headers:{Accept:'application/json'},pdlResponse:'json'},30000);break;}
+                    catch(e){if(isAbort(e)||e.status===401||e.status===403||e.status===404||attempt===settings.retries)throw e;await retryWait(e,attempt);}
+                }
+                const page=parseCommentPage(result.body,next,postId);for(const item of page.items)map.set(item.id,item);next=page.next;
+                if(next)await waitCancelable(250);
+            }
+            complete=!next;
+            if(!complete)reason='Dosažen limit stránek komentářů.';
+        }catch(e){if(isAbort(e))throw e;reason=redactLog(e.message);}
+        if(!complete){
+            for(const item of fallbackPostComments(postId,htmlText,doc)){
+                const id=item.id||item.author+'|'+item.body;
+                if(!map.has(id)&&!([...map.values()].some(c=>c.author===item.author&&c.body===item.body)))map.set(id,item);
+            }
+            addLog('Komentáře '+postId+': neúplné ('+(reason||'API nedostupné')+'); zachovávám dostupné.' ,'warn');
+        }
+        return {items:[...map.values()],complete,reason};
     }
 
     // =========================================================================
@@ -2004,7 +2452,7 @@
         const rawMedia = new Map(), attachmentVariants = new Map();
         const addImage = (raw, fromDOM = false) => {
             const u = httpUrl(raw, base);
-            if (!u) return;
+            if(!u||(!trustedPatreonURL(u.href)&&!publicHttpsURL(u.href)))return;
             const media = mediaInfo(u, postId);
             if (/patreon-media\/p\/post\//.test(u.pathname) && !media) return;
             if (!media && !fromDOM) return;
@@ -2040,7 +2488,7 @@
         }
         const addAttachment = (raw, name, kind, fallback) => {
             const u = httpUrl(raw, base);
-            if (!u || u.href === httpUrl(base, base)?.href || isContactLink(u,name)) return;
+            if(!u||u.href===httpUrl(base,base)?.href||isContactLink(u,name)||(!trustedPatreonURL(u.href)&&!publicHttpsURL(u.href)))return;
             if (attachments.has(u.href)) return;
             // Do not fetch local network targets or account/action URLs from post links.
             if (/^(localhost|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|\[)/i.test(u.hostname)
@@ -2083,14 +2531,28 @@
         return !STATE.shouldStop;
     }
 
-    function requestLinked(url) {
+    async function requestLinked(url){
+        if(!externalAllowed(url))throw statusError('EXTERNAL_BLOCKED','Externí odkaz není povolen.');
+        await networkGate();
+        if(!trustedPatreonURL(url)){
+            // Browser CORS, HTTPS, no cookies, no redirect, no referrer. Never use privileged GM XHR for arbitrary links.
+            const r=await controlledFetch(url,{credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',mode:'cors',pdlResponse:'blob'});
+            if(!publicHttpsURL(r.response.url))throw statusError('EXTERNAL_BLOCKED','Nepovolený finální cíl externího odkazu.');
+            return {response:r.body,responseHeaders:[...r.response.headers].map(([k,v])=>k+': '+v).join('\r\n'),finalUrl:r.response.url};
+        }
         return new Promise((resolve,reject)=>{
-            const clean=()=>{run.inflight=0;activeRequest=null;};
-            const bad=message=>{clean();reject(new Error(message));};
-            activeRequest=GM_xmlhttpRequest({method:'GET',url,anonymous:new URL(url).origin!==location.origin,responseType:'blob',timeout:180000,
-                onprogress:e=>{run.inflight=e.loaded||0;downloadMetrics();},
-                onload:r=>{clean();if(r.status>=200&&r.status<300&&r.response)resolve(r);else {const err=new Error('HTTP '+r.status);err.status=r.status;reject(err);}},
-                onerror:e=>bad(transferError(e,'Síťová chyba')),ontimeout:e=>bad(transferError(e,'Timeout')),onabort:()=>bad('Přerušeno')});
+            let settled=false,req;
+            const finish=(ok,result)=>{if(settled)return;settled=true;run.inflight=0;if(activeRequest===req)activeRequest=null;runAbort?.signal.removeEventListener('abort',cancel);ok?resolve(result):reject(result);};
+            const cancel=()=>{try{req?.abort?.();}catch{}finish(false,stopError());};
+            if(runAbort?.signal.aborted){cancel();return;}
+            try{
+                req=GM_xmlhttpRequest({method:'GET',url,anonymous:new URL(url).origin!==location.origin,responseType:'blob',timeout:180000,
+                    onprogress:e=>{run.inflight=e.loaded||0;downloadMetrics();},
+                    onload:r=>{if(r.status<200||r.status>=300)finish(false,httpFailure(r.status,r.responseHeaders));else if(!trustedPatreonURL(r.finalUrl||url))finish(false,statusError('EXTERNAL_BLOCKED','Přesměrování mimo Patreon/CDN odmítnuto.'));else if(!r.response)finish(false,new Error('Prázdná odpověď'));else finish(true,r);},
+                    onerror:e=>finish(false,new Error(transferError(e,'Síťová chyba'))),
+                    ontimeout:()=>finish(false,new Error('Časový limit')),onabort:()=>finish(false,stopError())});
+                if(!settled){activeRequest=req;runAbort?.signal.addEventListener('abort',cancel,{once:true});}
+            }catch(e){finish(false,e);}
         });
     }
 
@@ -2119,18 +2581,19 @@
         return root.innerHTML;
     }
 
-    async function saveAttachment(att, datePrefix, postId, usedNames) {
+    async function saveAttachment(att, datePrefix, postId, usedNames, force=false) {
         const key='att:'+stableUrl(att.url,postId);
         const prior=priorFile(key,[stableUrl(att.url,postId)],'attachments');
-        const reused=await reuseFile(key,prior,settings.mode==='all');
+        const reused=await reuseFile(key,prior,force);
         if(reused?.record){usedNames.add(reused.path.split('/').pop().toLowerCase());return {...reused.record,url:att.url,relativePath:reused.path,reused:true};}
+        if(!externalAllowed(att.url,false))return {skipped:true};
         let name = att.name.slice(0, 130) || 'soubor';
         let blob = null, pageHtml = null;
         if (att.kind === 'page') {
             let res;
             for(let attempt=0;attempt<=settings.retries;attempt++){
                 if(!await canContinue())return null;
-                try{res=await requestLinked(att.url);break;}catch(e){if(attempt===settings.retries)throw e;run.retries++;await sleep(1000*2**attempt);}
+                try{res=await requestLinked(att.url);break;}catch(e){if(attempt===settings.retries||isAbort(e)||e.code==='EXTERNAL_BLOCKED')throw e;await retryWait(e,attempt);}
             }
             const headers = res.responseHeaders || '';
             const mime = (headers.match(/^content-type:\s*([^;\r\n]+)/im)?.[1] || res.response.type || '').toLowerCase().trim();
@@ -2158,7 +2621,7 @@
             fileName = `${datePrefix}_${postId}_att_${index++}_${name}`;
         }
         usedNames.add(fileName.toLowerCase());
-        const relativePath = choosePath('attachments',fileName,postId,datePrefix,prior?.path);
+        let relativePath = choosePath('attachments',fileName,postId,datePrefix,prior?.path);
         fileName=relativePath.split('/').pop();
         const path = STATE.baseFolder + '/' + relativePath;
         let result;
@@ -2166,6 +2629,8 @@
         else if(blob){await verifyAttachmentBlob(blob,name);result=await saveArchiveBlob(blob,path);}
         else result=await transferAttachment(att,path);
         if(!result.ok)throw new Error(result.error||'Uložení přílohy selhalo');
+        if(result.actualPath?.startsWith(STATE.baseFolder+'/'))relativePath=result.actualPath.slice(STATE.baseFolder.length+1);
+        fileName=relativePath.split('/').pop();
         const record={name,fileName,relativePath,url:att.url};
         logFile(key,relativePath,record,result);
         return record;
@@ -2186,164 +2651,148 @@
     }
 
 
-    async function processPost(postUrl, postId) {
-        addLog(`Načítám detail postu: ${postUrl}`, 'info');
-
+    async function processPost(postUrl,postId,queuePost={},refresh=false){
+        const forceAll=settings.mode==='all'&&!refresh;
+        addLog('Načítám detail postu: '+postUrl,'info');
         let response;
         for(let attempt=0;attempt<=settings.retries;attempt++){
-            if(!await canContinue())return false;
-            try{response=await fetch(postUrl,{credentials:'include',signal:AbortSignal.timeout(60000)});if(!response.ok)throw new Error('HTTP '+response.status);break;}
-            catch(e){if(attempt===settings.retries||STATE.shouldStop)throw e;run.retries++;await sleep(1000*2**attempt);}
+            if(!await canContinue())throw stopError();
+            try{response=await controlledFetch(postUrl,{credentials:'include'},60000);break;}
+            catch(e){if(isAbort(e)||[401,403,404,410].includes(e.status)||attempt===settings.retries)throw e;await retryWait(e,attempt);}
         }
-        const htmlText = await response.text();
-
-        const parser = new DOMParser();
-        const doc = parser.parseFromString(htmlText, 'text/html');
-
-        // 1. Titulek
-        let title = 'Post_' + postId;
-        const titleEl = doc.querySelector('[data-tag="post-title"]') || doc.querySelector('h1');
-        if (titleEl && titleEl.textContent.trim()) {
-            title = titleEl.textContent.trim();
-        } else {
-            const docTitle = doc.querySelector('title');
-            if (docTitle) {
-                title = docTitle.textContent.replace(/\|.*$/, '').trim();
-            }
-        }
-        const cleanTitle = sanitizeFileName(title);
-
-        // 2. Datum publikace
-        let isoDate = '';
-        const metaDate = doc.querySelector('meta[property="article:published_time"]')?.content;
-        if (metaDate) {
-            const m = metaDate.match(/^(\d{4}-\d{2}-\d{2})/);
-            if (m) isoDate = m[1];
-        }
-
-        if (!isoDate) {
-            const jsonIso = htmlText.replace(/\\+"/g,'"').match(/"published_at"\s*:\s*"(\d{4}-\d{2}-\d{2})/);
-            if (jsonIso) isoDate = jsonIso[1];
-        }
-
-        let humanDate = '';
-        const dateEl = doc.querySelector('.lMmGsG_creatorInfo span#track-click, [class*="creatorInfo"] span#track-click, .lMmGsG_timestampRow span#track-click, span#track-click, [data-tag="post-published-at"]');
-        if (dateEl && dateEl.textContent.trim()) {
-            humanDate = dateEl.textContent.trim();
-        }
-
-        const displayDate = humanDate ? (isoDate ? `${humanDate} (${isoDate})` : humanDate) : (isoDate || 'Neznámé datum');
-        const datePrefix = isoDate || (humanDate ? sanitizeFileName(humanDate.replace(/[\s,]+/g, '_')) : 'Date');
-
-        // 3. Tagy – DEDUPLIKOVÁNO
-        const rawTags = Array.from(doc.querySelectorAll('[data-tag="post-tag"] p, [data-tag="post-tag"], [data-tag="post-collection"]'))
-            .map(el => el.textContent.trim())
-            .filter(t => t.length > 0 && t !== '•');
-
-        const seenTags = new Set();
-        const tags = [];
-        rawTags.forEach(t => {
-            const clean = t.replace(/^#/, '').trim();
-            const key = clean.toLowerCase();
-            if (clean && !seenTags.has(key)) {
-                seenTags.add(key);
-                tags.push(clean);
-            }
-        });
-
-        if(!matchFilters(title,tags,isoDate)){addLog('Přeskočeno filtrem: '+title,'info');return 'filtered';}
+        const htmlText=response.body,doc=new DOMParser().parseFromString(htmlText,'text/html');
+        const finalURL=response.response.url||postUrl;
+        if(!postURL(finalURL)||postURL(finalURL).id!==String(postId))throw statusError('AUTH','Patreon přesměroval mimo požadovaný detail; ověř přihlášení.');
+        const creator=creatorFromDoc(doc,postUrl);
+        if(creator&&creator.toLowerCase()!==STATE.creatorName.toLowerCase())throw statusError('UNAVAILABLE','Příspěvek patří jinému autorovi ('+creator+'); do tohoto archivu jej nezařadím.');
+        const title=doc.querySelector('[data-tag="post-title"],h1')?.textContent.trim()||doc.title?.replace(/\|.*$/,'').trim()||queuePost.title||'Post_'+postId;
+        const publishedAt=publishedFromDoc(doc,htmlText)||normalizedDate(queuePost.publishedAt);
+        const isoDate=publishedAt.slice(0,10);
+        const humanDate=doc.querySelector('[data-tag="post-published-at"],time[datetime]')?.textContent.trim()||'';
+        const displayDate=humanDate?(isoDate?humanDate+' ('+isoDate+')':humanDate):isoDate||'Neznámé datum';
+        const datePrefix=isoDate||'bez-data';
+        const tags=[...new Map([...doc.querySelectorAll('[data-tag="post-tag"] p,[data-tag="post-tag"],[data-tag="post-collection"]')].map(e=>e.textContent.trim().replace(/^#/,'')).filter(x=>x&&x!=='•').map(x=>[x.toLowerCase(),x])).values()];
         const contentEl=doc.querySelector('.patreon-post-content, [data-tag="post-content"], .Bg7dxW_postContent');
+        if(doc.querySelector('[data-tag="post-unlock-button"], [data-tag="post-locked"], [data-tag="locked-post-content"]'))throw statusError('LOCKED','Příspěvek není zpřístupněn účtu.');
+        if(!doc.querySelector('[data-tag="post-title"]')&&!contentEl)throw statusError('AUTH','Detail není dostupný nebo vyžaduje přihlášení.');
+        if(!matchFilters(title,tags,isoDate)){addLog('Přeskočeno filtrem: '+title,'info');return 'filtered';}
         const {images:fullImages,attachments}=collectPostMedia(doc,htmlText,postUrl,postId,contentEl);
-        if(doc.querySelector('[data-tag="post-unlock-button"], [data-tag="post-locked"], [data-tag="locked-post-content"]'))throw new Error('Příspěvek není zpřístupněn.');
-        if(!doc.querySelector('[data-tag="post-title"]')&&!contentEl)throw new Error('Detail příspěvku není dostupný nebo vyžaduje přihlášení.');
-        const comments=await extractPostComments(postId,htmlText,doc);
+        activePost=activeScope.posts[postId]||={files:{},complete:false};
+        activePost.files||={};activePostId=String(postId);
+        const old=activePost.record;activePriorRecord=old;
+        let commentResult={items:old?.comments||[],complete:!settings.dlComments,reason:''};
+        if(settings.dlComments)commentResult=await extractPostComments(postId,htmlText,doc);
+        const comments=commentResult.items;
+        if(!commentResult.complete&&old?.comments?.length){
+            const seen=new Set(comments.map(c=>c.id||c.author+'|'+c.body));
+            for(const c of old.comments)if(!seen.has(c.id||c.author+'|'+c.body))comments.push(c);
+        }
         const cleaned=contentEl?cleanMarkup(contentEl.cloneNode(true),postUrl,true):'';
-        const fp=await fingerprint([title,isoDate,tags,cleaned.replace(/https?:\/\/[^"' ]+/g,u=>stableUrl(u,postId)),fullImages.map(i=>i.key),attachments.map(a=>[stableUrl(a.url,postId),a.name]),comments.map(c=>[c.author,c.body])]);
-        activePost=activeScope.posts[postId] ||= {files:{},complete:false};
-        const old=activePost.record;
+        const fp=await fingerprint([title,publishedAt,tags,cleaned.replace(/https?:\/\/[^"' ]+/g,u=>stableUrl(u,postId)),fullImages.map(i=>i.key),attachments.map(a=>[stableUrl(a.url,postId),a.name]),settings.dlComments?comments.map(c=>[c.id,c.author,c.body]):old?.commentsText]);
         const changed=!!activePost.fingerprint&&activePost.fingerprint!==fp;
-        if(settings.mode==='updated'&&activePost.complete&&activePost.fingerprint===fp){STATE.stats.skippedDuplicates++;return 'filtered';}
+        if(settings.mode==='updated'&&completeForSettings(activePost)&&!changed&&activePost.fingerprint===fp){STATE.stats.skippedDuplicates++;return 'filtered';}
         if(changed)run.updated++;
-        activePost.complete=false;checkpoint();
-        const postHtmlFileName=`${datePrefix}_${postId}.html`;
-        const htmlPath=choosePath('posts',postHtmlFileName,postId,datePrefix,old?.htmlPostPath);
-        const postRecord={id:postId,url:postUrl,title,date:displayDate,dateIso:isoDate,tags,contentHtml:'',commentsCount:comments.length,commentsText:comments.map(c=>c.author+': '+c.body).join('\n'),images:settings.dlImages?[]:(old?.images||[]),attachments:(settings.dlAttachments||settings.dlLinkedPages||settings.dlAV)?[]:(old?.attachments||[]),htmlPostPath:htmlPath};
-        addLog(`Post "${cleanTitle}": ${fullImages.length} obrázků, ${attachments.length} příloh${changed?' – změněný':''}.`,'info');
-
-        let complete = true;
-        const fail = name => {
-            complete = false;
-            STATE.stats.errors++;
-            addLog(`Nepodařilo se stáhnout: ${name}`, 'error');
-        };
-        // --- STAHOVÁNÍ OBRÁZKŮ ---
-        if (settings.dlImages) {
-            let imgIndex = 0;
-            for (const img of fullImages) {
-                if (!await canContinue()) return false;
-                imgIndex++;
-                const imgFileName = `${datePrefix}_${postId}_img${String(imgIndex).padStart(2, '0')}.${img.ext}`;
-                const key='img:'+img.key;
+        activePost.complete=false;activePost.status='in_progress';activePost.coverage||={};
+        const requested=currentCoverage(),coverage={...activePost.coverage},required=new Set(),failedKeys=new Set();
+        for(const [key,value] of Object.entries(requested))if(value)coverage[key]=true;
+        const postHtmlFileName=datePrefix+'_'+postId+'.html';
+        let htmlPath=choosePath('posts',postHtmlFileName,postId,datePrefix,old?.htmlPostPath);
+        const postRecord={id:postId,url:postURL(postUrl).url,title,date:displayDate,dateIso:isoDate,publishedAt,tags,contentHtml:'',commentsCount:settings.dlComments?comments.length:old?.commentsCount||0,commentsText:settings.dlComments?comments.map(c=>c.author+': '+c.body).join('\n'):old?.commentsText||'',comments:settings.dlComments?comments:old?.comments||[],commentsComplete:settings.dlComments?commentResult.complete:old?.commentsComplete||false,images:[...(old?.images||[])],attachments:[...(old?.attachments||[])],htmlPostPath:settings.dlPostsHtml?htmlPath:old?.htmlPostPath||''};
+        const upsert=(list,record)=>{const i=list.findIndex(x=>x.relativePath===record.relativePath);if(i<0)list.push(record);else list[i]=record;};
+        // Save enough metadata before the first binary write; a reload can recover the exact pending files.
+        activePost.record=postRecord;activePost.coverage=coverage;checkpoint();
+        clearPostFailure(activeScope,postId,'detail');
+        addLog('Post "'+sanitizeFileName(title)+'": '+fullImages.length+' obrázků, '+attachments.length+' příloh'+(changed?' – změněný':'')+'.','info');
+        function fail(key,kind,name,error,path=''){
+            if(isAbort(error))return;
+            failedKeys.add(key);coverage[kind]=false;STATE.stats.errors++;
+            safePostFailure(activeScope,{id:postId,url:postUrl,title},key,kind,error,classifyError(error),name,path);
+            addLog('Nepodařilo se uložit '+name+': '+(error?.message||error),'error');
+        }
+        if(settings.dlComments&&!commentResult.complete)fail('comments','comments','komentáře',new Error(commentResult.reason||'Neúplný seznam'));
+        else if(settings.dlComments)clearPostFailure(activeScope,postId,'comments');
+        if(settings.dlImages){
+            let index=0;
+            for(const img of fullImages){
+                if(!await canContinue())throw stopError();
+                index++;const key='img:'+img.key;required.add(key);
+                const name=datePrefix+'_'+postId+'_img'+String(index).padStart(2,'0')+'.'+img.ext;
                 const prior=priorFile(key,img.urls.map(u=>stableUrl(u,postId)),'images');
-                const cached=await reuseFile(key,prior,settings.mode==='all'||(prior?.record?.origUrl&&httpUrl(prior.record.origUrl,postUrl)&&mediaInfo(httpUrl(prior.record.origUrl,postUrl),postId)?.full===false));
-                if(cached){postRecord.images.push({...cached.record,fileName:cached.path.split('/').pop(),relativePath:cached.path,origUrl:img.urls[0]});continue;}
-                let relativePath=choosePath('images',imgFileName,postId,datePrefix,prior?.path);
-                if(!prior&&(Object.values(activePost.files).some(f=>f.path===relativePath)||(old?.images||[]).some(f=>f.relativePath===relativePath))) relativePath=choosePath('images',imgFileName.replace(/\.[^.]+$/,m=>'_'+String(img.key).replace(/[^a-z0-9]/gi,'').slice(0,12)+m),postId,datePrefix);
-                updateHUDStatus(`Stahuji obrázek ${imgIndex}/${fullImages.length} postu...`);
-                const result=await archiveTransfer(img.urls,STATE.baseFolder+'/'+relativePath,'image');
-                if(!result.ok){if(STATE.shouldStop)return false;fail(imgFileName+' ('+(result.error||'přenos selhal')+')');continue;}
-                const record={fileName:relativePath.split('/').pop(),relativePath,origUrl:result.url};
-                postRecord.images.push(record);logFile(key,relativePath,record,result);
-                STATE.stats.imagesDownloaded++;updateHUDStats();
-                await sleep(200);
+                let path=choosePath('images',name,postId,datePrefix,prior?.path);
+                try{
+                    const cached=await reuseFile(key,prior,forceAll||(prior?.record?.origUrl&&httpUrl(prior.record.origUrl,postUrl)&&mediaInfo(httpUrl(prior.record.origUrl,postUrl),postId)?.full===false));
+                    if(cached?.record){upsert(postRecord.images,{...cached.record,fileName:cached.path.split('/').pop(),relativePath:cached.path});activePost.files[key].archived=false;clearPostFailure(activeScope,postId,key);checkpoint();continue;}
+                    if(!prior&&Object.values(activePost.files).some(f=>f.path===path))path=choosePath('images',name.replace(/\.[^.]+$/,m=>'_'+String(img.key).replace(/[^a-z0-9]/gi,'').slice(0,12)+m),postId,datePrefix);
+                    updateHUDStatus('Obrázek '+index+'/'+fullImages.length+': '+title);
+                    const result=await archiveTransfer(img.urls,STATE.baseFolder+'/'+path,'image');
+                    if(!result.ok)throw Object.assign(new Error(result.error||'Přenos obrázku selhal'),{status:result.status});
+                    if(result.actualPath?.startsWith(STATE.baseFolder+'/'))path=result.actualPath.slice(STATE.baseFolder.length+1);
+                    const record={fileName:path.split('/').pop(),relativePath:path,origUrl:result.url};
+                    upsert(postRecord.images,record);logFile(key,path,record,result);STATE.stats.imagesDownloaded++;updateHUDStats();
+                }catch(e){if(isAbort(e))throw e;if(e.code==='EXTERNAL_BLOCKED'){required.delete(key);continue;}fail(key,'images',name,e,path);}
+                await waitCancelable(100);
             }
         }
-
-        // --- STAHOVÁNÍ PŘÍLOH A ODKAZŮ ---
-        const usedNames = new Set();
-        for (const att of attachments) {
+        const usedNames=new Set();
+        for(const att of attachments){
             const av=/\.(mp[34]|mov|m4[av]|webm|wav|flac|ogg|ogv|aac|mkv)$/i.test(att.name)||/\.(mp[34]|mov|m4[av]|webm|wav|flac|ogg|ogv|aac|mkv)$/i.test(new URL(att.url).pathname);
+            const kind=av?'av':att.kind==='page'?'linkedPages':'attachments';
             if(av?!settings.dlAV:att.kind==='page'?(!settings.dlLinkedPages&&!settings.dlAttachments&&!settings.dlAV):!settings.dlAttachments)continue;
-            if (!await canContinue()) return false;
-            updateHUDStatus(`Stahuji přílohu / odkaz: ${att.name}...`);
-            try {
-                const saved = await saveAttachment(att, datePrefix, postId, usedNames);
-                if (saved?.skipped) continue;
-                if (!saved) { fail(att.name); continue; }
-                postRecord.attachments.push(saved);
-                if (settings.dlImages && /\.(jpg|jpeg|png|webp|gif|avif|bmp)$/i.test(saved.fileName)) {
-                    postRecord.images.push({ fileName: saved.fileName, relativePath: saved.relativePath, origUrl: saved.url });
-                }
-                if(!saved.reused) STATE.stats.attachmentsDownloaded++;
-                updateHUDStats();
-            } catch (err) {
-                if(STATE.shouldStop)return false;
-                fail(att.name + ' (' + err.message + ')');
+            if(!await canContinue())throw stopError();
+            const key='att:'+stableUrl(att.url,postId);required.add(key);
+            updateHUDStatus('Příloha: '+att.name);
+            try{
+                const saved=await saveAttachment(att,datePrefix,postId,usedNames,forceAll);
+                if(saved?.skipped){required.delete(key);clearPostFailure(activeScope,postId,key);continue;}
+                if(!saved)throw new Error('Příloha nebyla uložena');
+                upsert(postRecord.attachments,saved);
+                if(settings.dlImages&&/\.(jpg|jpeg|png|webp|gif|avif|bmp|tiff?)$/i.test(saved.fileName))upsert(postRecord.images,{fileName:saved.fileName,relativePath:saved.relativePath,origUrl:saved.url});
+                if(activePost.files[key])activePost.files[key].archived=false;
+                clearPostFailure(activeScope,postId,key);checkpoint();if(!saved.reused)STATE.stats.attachmentsDownloaded++;updateHUDStats();
+            }catch(e){
+                if(isAbort(e))throw e;
+                if(e.code==='EXTERNAL_BLOCKED'){required.delete(key);clearPostFailure(activeScope,postId,key);addLog('Externí / nepovolený soubor přeskočen: '+att.name,'warn');continue;}
+                fail(key,requested[kind]?kind:(settings.dlAttachments?'attachments':'av'),att.name,e);
             }
-            await sleep(200);
+            await waitCancelable(100);
         }
-        for(const record of old?.attachments||[]) if(!postRecord.attachments.some(a=>a.url===record.url)&&validPath(record.relativePath)) postRecord.attachments.push(record);
-        for(const record of old?.images||[]) if(!postRecord.images.some(a=>a.relativePath===record.relativePath)&&validPath(record.relativePath)) postRecord.images.push(record);
-        postRecord.contentHtml = localizeContent(contentEl, postUrl, postRecord);
-
+        // Keep old, successfully archived files, but mark removed sources as history rather than endlessly retrying them.
+        for(const [key,f] of Object.entries(activePost.files)){
+            if(key==='html')continue;
+            const enabled=key.startsWith('img:')?settings.dlImages:key.startsWith('att:')?(settings.dlAttachments&&settings.dlLinkedPages&&settings.dlAV):false;
+            if(required.has(key))f.archived=false;else if(enabled)f.archived=true;
+        }
+        for(const record of old?.attachments||[])if(validPath(record.relativePath)&&!postRecord.attachments.some(a=>a.relativePath===record.relativePath)&&Object.values(activePost.files).some(f=>f.path===record.relativePath&&f.done))postRecord.attachments.push({...record,archived:true});
+        for(const record of old?.images||[])if(validPath(record.relativePath)&&!postRecord.images.some(a=>a.relativePath===record.relativePath)&&Object.values(activePost.files).some(f=>f.path===record.relativePath&&f.done))postRecord.images.push({...record,archived:true});
+        const verifiedPaths=new Set(Object.values(activePost.files).filter(f=>f.done).map(f=>f.path));
+        const currentPost={...postRecord,images:postRecord.images.filter(f=>verifiedPaths.has(f.relativePath)),attachments:postRecord.attachments.filter(f=>verifiedPaths.has(f.relativePath))};
+        postRecord.contentHtml=localizeContent(contentEl,postUrl,currentPost);
         if(settings.dlPostsHtml){
-            const key='html';
-            const prior=activePost.files[key] || (old?.htmlPostPath?Object.values(activePost.files).find(f=>f.path===old.htmlPostPath)||{path:old.htmlPostPath,legacy:true}:null);
-            const htmlSig=await fingerprint([driveEnabled()?'cloud-html-2.4':'local-html',fp,postRecord.images.map(x=>x.relativePath),postRecord.attachments.map(x=>x.relativePath),driveEnabled()?Object.values(activePost.files).filter(f=>f.done&&f.path!==htmlPath).map(f=>[f.path,f.driveId]).sort():null]);
-            const cached=await reuseFile(key,prior,((driveEnabled()||settings.mode!=='missing')&&prior?.signature!==htmlSig)||(changed&&settings.mode!=='missing')||!activePost.fingerprint||settings.mode==='all'||prior?.path!==htmlPath||(!old?.htmlPostPath)||((old?.images||[]).length!==postRecord.images.length)||((old?.attachments||[]).length!==postRecord.attachments.length));
-            if(!cached){
-                const result=await saveArchiveText(buildOfflinePostHtml(postRecord,comments),STATE.baseFolder+'/'+htmlPath);
-                if(!result.ok){if(STATE.shouldStop)return false;fail(postHtmlFileName+' ('+(result.error||'zápis selhal')+')');postRecord.htmlPostPath=old?.htmlPostPath||'';}
-                else {logFile(key,htmlPath,null,result);activePost.files[key].signature=htmlSig;checkpoint();STATE.stats.postsDownloaded++;}
-            }
-        }else postRecord.htmlPostPath=old?.htmlPostPath||'';
-        activePost.record=postRecord;
-        activePost.complete=complete&&!STATE.shouldStop&&!Object.values(activePost.files).some(f=>f.done===false);
-        if(activePost.complete&&(settings.mode!=='missing'||!changed))activePost.fingerprint=fp;
-        checkpoint();
-        STATE.galleryCatalog=Object.values(activeScope.posts).map(p=>p.record).filter(Boolean);
-        if(!driveEnabled())GM_setValue('patreon_catalog_'+STATE.creatorName+'_'+STATE.baseFolder,STATE.galleryCatalog);
-        addLog(`Post "${cleanTitle}" ${activePost.complete ? 'dokončen' : 'nedokončen'} (${comments.length} komentářů).`, activePost.complete ? 'success' : 'warn');
+            const key='html';required.add(key);
+            const prior=activePost.files[key]||(old?.htmlPostPath?{path:old.htmlPostPath,legacy:true}:null);
+            const htmlSig=await fingerprint(['html-2.5',driveEnabled()?'drive':'local',fp,postRecord.images.map(x=>x.relativePath),postRecord.attachments.map(x=>x.relativePath),commentResult.complete,driveEnabled()?Object.values(activePost.files).filter(f=>f.done&&f.path!==htmlPath).map(f=>[f.path,f.driveId]).sort():null]);
+            try{
+                const cached=await reuseFile(key,prior,forceAll||prior?.signature!==htmlSig||prior?.path!==htmlPath);
+                if(!cached){
+                    const result=await saveArchiveText(buildOfflinePostHtml({...currentPost,contentHtml:postRecord.contentHtml},comments),STATE.baseFolder+'/'+htmlPath);
+                    if(!result.ok)throw new Error(result.error||'HTML nebylo uloženo');
+                    if(result.actualPath?.startsWith(STATE.baseFolder+'/'))htmlPath=result.actualPath.slice(STATE.baseFolder.length+1);
+                    postRecord.htmlPostPath=htmlPath;logFile(key,htmlPath,null,result);activePost.files[key].signature=htmlSig;
+                    STATE.stats.postsDownloaded++;
+                }
+                clearPostFailure(activeScope,postId,key);
+            }catch(e){if(isAbort(e))throw e;fail(key,'html',postHtmlFileName,e,htmlPath);postRecord.htmlPostPath=old?.htmlPostPath||'';}
+        }
+        activePost.complete=!STATE.shouldStop&&failedKeys.size===0&&[...required].every(k=>activePost.files[k]?.done)&&Object.entries(requested).every(([k,v])=>!v||coverage[k]);
+        coverage.externalPolicy=settings.externalLinks==='off'||externalApproved===false?'off':'allow';
+        activePost.coverage=coverage;activePost.status=activePost.complete?'complete':'partial';
+        if(activePost.complete){
+            activePost.fingerprint=fp;clearResolvedFailures(activeScope,postId,required);
+            // Obsolete failure keys from a fully checked source no longer block a successful post.
+            for(const [k,f] of Object.entries(activeScope.failures))if(f.postId===String(postId)&&!required.has(f.key)&&f.key!=='comments'&&((f.kind==='images'&&settings.dlImages)||(f.kind==='attachments'&&settings.dlAttachments)||(f.kind==='av'&&settings.dlAV)||(f.kind==='linkedPages'&&settings.dlLinkedPages)))delete activeScope.failures[k];
+        }
+        checkpoint();STATE.galleryCatalog=Object.values(activeScope.posts).map(p=>p.record).filter(Boolean);
+        addLog('Post "'+sanitizeFileName(title)+'" '+(activePost.complete?'dokončen':'nedokončen')+' ('+postRecord.commentsCount+' komentářů).',activePost.complete?'success':'warn');
         return activePost.complete;
     }
 
@@ -2630,11 +3079,14 @@
         }
         const observer=typeof IntersectionObserver==='function'?new IntersectionObserver(entries=>{for(const e of entries)if(e.isIntersecting){observer.unobserve(e.target);e.target._pdlLoad?.();}},{rootMargin:'100px'}):null;
         if(data.online){const note=document.createElement('p');note.textContent=data.diagnostic||'Probíhá ověřování souborů a načítání náhledů z Disku…';document.querySelector('header')?.append(note);}
-        const id=p=>p.creator+'|'+p.id+'|'+(p.htmlPostPath||'');
+        const id=p=>p.creator+'|'+p.id;const legacyId=p=>p.creator+'|'+p.id+'|'+(p.htmlPostPath||'');
         const make=(tag,text,cls)=>{const e=document.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e;};
         const read=(key,d)=>{try{return JSON.parse(localStorage.getItem('pdl2:'+data.name+':'+key))??d;}catch{return d;}};
         const put=(key,v)=>{try{localStorage.setItem('pdl2:'+data.name+':'+key,JSON.stringify(v));}catch{}};
-        let preferences=read('prefs',{}), filtered=[], slides=[], position=0, zoom=1, timer=null, pan={x:0,y:0};
+        let preferences=read('prefs',{}),filtered=[],slides=[],position=0,zoom=1,timer=null,pan={x:0,y:0};
+        if(!preferences||typeof preferences!=='object'||Array.isArray(preferences))preferences={};
+        for(const p of all)if(!preferences[id(p)]&&preferences[legacyId(p)])preferences[id(p)]=preferences[legacyId(p)];
+        let page=Math.max(0,Number(read('page',0))||0);const pageSize=Math.min(200,Math.max(30,Number(data.pageSize)||100));
         const favorite=p=>!!preferences[id(p)]?.favorite;
         const hidden=p=>!!preferences[id(p)]?.hidden;
         const rating=p=>Number(preferences[id(p)]?.rating)||0;
@@ -2656,7 +3108,7 @@
         function mediaSource(node,file,thumb=false){
             const isImage=node.tagName==='IMG';
             const valid=value=>/^data:image\/(jpeg|png|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(value||'');
-            if(!data.online){node.src=file.relativePath;return;}
+            if(!data.online){if(['missing','mismatch'].includes(file.integrity)){if(isImage)node.alt='Soubor chybí nebo je poškozený';else node.title='Soubor chybí nebo je poškozený';return;}node.src=file.relativePath;return;}
             if(!isImage){node.replaceWith(make('p','Video/audio otevři odkazem Originál na Disku.'));return;}
             if(valid(file.embeddedThumb))node.src=file.embeddedThumb;
             if(!file.driveId){node.alt=file.integrity==='missing'?'Soubor chybí':'Soubor není ověřen';return;}
@@ -2680,31 +3132,45 @@
         $('theme').onclick=()=>{const v=document.body.classList.toggle('light');put('light',v);};
         if(read('light',false))document.body.classList.add('light');
         $('layout').value=read('layout','grid');
+        const filterKeys=['search','creator','tag','mode','sort','layout','dateFrom','dateTo','typeFilter','statusFilter'];
+        const savedFilters=read('filters',{});for(const k of filterKeys){const el=$(k);if(el&&typeof savedFilters[k]==='string'&&!(k==='tag'&&fromTag)){el.value=savedFilters[k];if(el.tagName==='SELECT'&&!el.value&&!Array.from(el.options).some(o=>o.value===''))el.selectedIndex=0;}}
+        const searchIndex=new Map(all.map(p=>[id(p),[p.title,p.creator,(p.tags||[]).join(' '),(p.contentHtml||'').replace(/<[^>]+>/g,' '),(p.attachments||[]).map(a=>a.name).join(' '),p.commentsText||''].join(' ').toLowerCase()]));
+        const stamp=p=>{const t=Date.parse(p.publishedAt||p.dateIso||'');return Number.isFinite(t)?t:null;};
+        function compareDate(a,b,ascending){const x=stamp(a),y=stamp(b);if(x===null||y===null){if(x!==y)return x===null?1:-1;}const aid=String(a.id),bid=String(b.id);return (ascending?1:-1)*((x??0)-(y??0)||aid.length-bid.length||aid.localeCompare(bid));}
         function render(){
-            const q=$('search').value.toLowerCase().trim(), creator=$('creator').value, tag=$('tag').value, mode=$('mode').value, sort=$('sort').value;
+            const q=$('search').value.toLowerCase().trim(),creator=$('creator').value,tag=$('tag').value,mode=$('mode').value,sort=$('sort').value,dateFrom=$('dateFrom').value,dateTo=$('dateTo').value,type=$('typeFilter').value,status=$('statusFilter').value;
+            put('filters',Object.fromEntries(filterKeys.map(k=>[k,$(k).value])));
             filtered=all.filter(p=>{
-                const text=[p.title,p.creator,(p.tags||[]).join(' '),(p.contentHtml||'').replace(/<[^>]+>/g,' '),(p.attachments||[]).map(a=>a.name).join(' '),p.commentsText||'',preferences[id(p)]?.tags||''].join(' ').toLowerCase();
+                const text=(searchIndex.get(id(p))||'')+' '+String(preferences[id(p)]?.tags||'').toLowerCase();
+                const date=(p.dateIso||p.publishedAt||'').slice(0,10),matchesType=!type||files(p).some(f=>f.type===type);
                 return (!q||text.includes(q))&&(!creator||creator===p.creator)&&(!tag||(p.tags||[]).includes(tag))
-                    &&(mode==='hidden'?hidden(p):!hidden(p))&&(mode!=='favorites'||favorite(p));
+                    &&(mode==='hidden'?hidden(p):!hidden(p))&&(mode!=='favorites'||favorite(p))&&(!dateFrom||date&&date>=dateFrom)&&(!dateTo||date&&date<=dateTo)&&matchesType&&(!status||(status==='complete'?p.archiveStatus==='complete':p.archiveStatus!=='complete'));
             });
-            filtered.sort((a,b)=>sort==='oldest'?Number(a.id)-Number(b.id):sort==='title'?a.title.localeCompare(b.title):sort==='rating'?rating(b)-rating(a):Number(b.id)-Number(a.id));
+            filtered.sort((a,b)=>sort==='oldest'?compareDate(a,b,true):sort==='title'?String(a.title).localeCompare(String(b.title)):sort==='rating'?rating(b)-rating(a)||compareDate(a,b,false):compareDate(a,b,false));
             const grid=$('grid');observer?.disconnect();grid.textContent='';grid.className=$('layout').value;
             put('layout',$('layout').value);slides=[];
             let images=0,attachments=0,videos=0;
+            const lookup=new Map();
             for(const p of filtered){
-                const fs=files(p);const media=fs.filter(f=>f.type!=='file');
-                const first=slides.length;media.forEach(f=>slides.push({p,f}));
+                const fs=files(p),media=fs.filter(f=>f.type!=='file'&&!['missing','mismatch'].includes(f.integrity));
+                const first=slides.length;media.forEach(f=>slides.push({p,f}));lookup.set(id(p),{fs,media,first});
                 images+=fs.filter(f=>f.type==='image').length;videos+=fs.filter(f=>f.type==='video'||f.type==='audio').length;attachments+=(p.attachments||[]).length;
+            }
+            const pages=Math.max(1,Math.ceil(filtered.length/pageSize));page=Math.min(pages-1,Math.max(0,page));put('page',page);
+            $('pageInfo').textContent='Strana '+(page+1)+' / '+pages;$('pagePrev').disabled=page===0;$('pageNext').disabled=page>=pages-1;
+            const fragment=document.createDocumentFragment();
+            for(const p of filtered.slice(page*pageSize,(page+1)*pageSize)){
+                const {fs,media,first}=lookup.get(id(p));
                 const article=make('article',null,'post');
                 const thumb=media.find(f=>f.type==='image');
                 if(thumb){const img=make('img',null,'thumb');img.alt=p.title;mediaSource(img,thumb,true);img.loading='lazy';img.onclick=()=>open(first+media.indexOf(thumb));article.append(img);}
                 else if(media.length){const tile=button('▶ Přehrát média',()=>open(first));tile.className='placeholder';article.append(tile);}
                 else{const ph=make('div','Příspěvek bez náhledu','placeholder');article.append(ph);}
                 const body=make('div',null,'body');
-                body.append(make('h2',p.title),make('div',p.creator+' · '+(p.date||'Neznámé datum'),'muted'));
+                body.append(make('h2',p.title),make('div',p.creator+' · '+(p.date||'Neznámé datum'),'muted'),make('div',({complete:'Dokončeno',partial:'Nedokončeno',locked:'Uzamčeno',unavailable:'Nedostupné',retryable:'Chyba',auth:'Přihlášení nutné',in_progress:'Rozpracováno',rate_limited:'Omezení serveru'})[p.archiveStatus]||'Neověřeno','status '+(p.archiveStatus==='complete'?'good':'warn')));
                 body.append(make('p',(p.tags||[]).map(t=>'#'+t).join(' '),'tags'));
                 const actions=make('div',null,'actions');
-                if(data.online)actions.append(button('Celý příspěvek',()=>{detail.hidden=!detail.hidden;if(!detail.hidden)detail.scrollIntoView({block:'nearest'});}));else if(p.htmlPostPath)actions.append(link(p.htmlPostPath,'Celý příspěvek'));if(cloudLink({driveId:p.htmlDriveId}))actions.append(link(cloudLink({driveId:p.htmlDriveId}),'Příspěvek na Disku'));if(thumb&&cloudLink(thumb))actions.append(link(cloudLink(thumb),'Obrázek na Disku'));
+                if(data.online)actions.append(button('Celý příspěvek',()=>{detail.hidden=!detail.hidden;if(!detail.hidden)detail.scrollIntoView({block:'nearest'});}));else if(p.htmlPostPath&&!['missing','mismatch'].includes(p.htmlStatus))actions.append(link(p.htmlPostPath,'Celý příspěvek'));if(cloudLink({driveId:p.htmlDriveId}))actions.append(link(cloudLink({driveId:p.htmlDriveId}),'Příspěvek na Disku'));if(thumb&&cloudLink(thumb))actions.append(link(cloudLink(thumb),'Obrázek na Disku'));
                 if(media.length)actions.append(button('Média ('+media.length+')',()=>open(first)));
                 actions.append(button(favorite(p)?'★ Oblíbené':'☆ Oblíbit',()=>pref(p,'favorite',!favorite(p))),button(hidden(p)?'Zobrazit':'Skrýt',()=>pref(p,'hidden',!hidden(p))));
                 const rate=make('select');rate.setAttribute('aria-label','Hodnocení');option(rate,'0','Bez hodnocení');for(let n=1;n<=5;n++)option(rate,String(n),'★'.repeat(n));rate.value=String(rating(p));rate.onchange=()=>pref(p,'rating',Number(rate.value));actions.append(rate);
@@ -2721,10 +3187,10 @@
                     body.append(detail);
                 }
                 const localTags=preferences[id(p)]?.tags;if(localTags)body.append(make('div',localTags,'muted'));
-                if(p.attachments?.length){const list=make('details');list.append(make('summary','Přílohy ('+p.attachments.length+')'));for(const a of p.attachments){const line=make('div',null,'file');if(!data.online)line.append(link(a.relativePath,a.name||a.fileName||'Soubor'));else line.append(make('span',(a.name||a.fileName||'Soubor')+(cloudLink(a)?'':' – chybí / neověřeno')));if(cloudLink(a))line.append(document.createTextNode(' · '),link(cloudLink(a),'Google Disk'));list.append(line);}body.append(list);}
-                article.append(body);grid.append(article);
+                if(p.attachments?.length){const list=make('details');list.append(make('summary','Přílohy ('+p.attachments.length+')'));for(const a of p.attachments){const line=make('div',null,'file');if(!data.online){if(['missing','mismatch'].includes(a.integrity))line.append(make('span',(a.name||a.fileName||'Soubor')+' – '+(a.integrity==='missing'?'chybí':'poškozený')));else line.append(link(a.relativePath,a.name||a.fileName||'Soubor'));}else line.append(make('span',(a.name||a.fileName||'Soubor')+(cloudLink(a)?'':' – chybí / neověřeno')));if(cloudLink(a))line.append(document.createTextNode(' · '),link(cloudLink(a),'Google Disk'));list.append(line);}body.append(list);}
+                article.append(body);fragment.append(article);
             }
-            $('stats').textContent=filtered.length+' příspěvků · '+images+' obrázků · '+attachments+' příloh · '+videos+' video/audio';
+            grid.append(fragment);$('stats').textContent=filtered.length+' / '+all.length+' příspěvků · '+images+' obrázků · '+attachments+' příloh · '+videos+' video/audio';
             $('empty').hidden=!!filtered.length;
         }
         function open(n){
@@ -2742,31 +3208,49 @@
         }
         function transform(){const n=$('active-media');if(n?.tagName==='IMG')n.style.transform='translate('+pan.x+'px,'+pan.y+'px) scale('+zoom+')';}
         function step(by){open(position+by);}
+        function stepPost(by){if(!slides.length)return;const start=id(slides[position].p);for(let n=1;n<slides.length;n++){const i=(position+by*n+slides.length*2)%slides.length;if(id(slides[i].p)!==start){open(i);return;}}}
         function close(){clearInterval(timer);timer=null;$('play').textContent='Prezentace';$('stage').textContent='';$('modal').hidden=true;document.body.style.overflow='';}
-        $('prev').onclick=()=>step(-1);$('next').onclick=()=>step(1);$('close').onclick=close;
+        $('prev').onclick=()=>step(-1);$('next').onclick=()=>step(1);$('prevPost').onclick=()=>stepPost(-1);$('nextPost').onclick=()=>stepPost(1);$('close').onclick=close;
+        $('pagePrev').onclick=()=>{page--;render();window.scrollTo(0,0);};$('pageNext').onclick=()=>{page++;render();window.scrollTo(0,0);};
         $('plus').onclick=()=>{zoom=Math.min(8,zoom*1.25);transform();};$('minus').onclick=()=>{zoom=Math.max(.2,zoom/1.25);transform();};
         $('fit').onclick=()=>{zoom=1;pan={x:0,y:0};const n=$('active-media');if(n)n.classList.remove('native');transform();};
         $('native').onclick=()=>{const n=$('active-media');if(n?.tagName==='IMG'){n.classList.toggle('native');zoom=1;pan={x:0,y:0};transform();}};
         $('full').onclick=()=>{if(document.fullscreenElement)document.exitFullscreen?.();else $('modal').requestFullscreen?.();};
         $('play').onclick=()=>{if(timer){clearInterval(timer);timer=null;$('play').textContent='Prezentace';}else{timer=setInterval(()=>step(1),Math.max(1,Number($('interval').value)||5)*1000);$('play').textContent='Zastavit prezentaci';}};
-        $('resume').onclick=()=>{const last=read('last',null);const n=slides.findIndex(x=>last&&id(x.p)===last.id&&x.f.relativePath===last.path);if(n>=0)open(n);};
+        $('resume').onclick=()=>{const last=read('last',null);const n=slides.findIndex(x=>last&&(id(x.p)===last.id||legacyId(x.p)===last.id)&&x.f.relativePath===last.path);if(n>=0)open(n);};
         $('stage').addEventListener('wheel',e=>{if($('active-media')?.tagName==='IMG'){e.preventDefault();zoom=Math.max(.2,Math.min(8,zoom*(e.deltaY<0?1.12:.9)));transform();}},{passive:false});
         let drag=null;
         $('stage').addEventListener('pointerdown',e=>{if($('active-media')?.tagName==='IMG'){e.preventDefault();drag={x:e.clientX-pan.x,y:e.clientY-pan.y};$('stage').setPointerCapture(e.pointerId);}});
         $('stage').addEventListener('pointermove',e=>{if(drag){pan={x:e.clientX-drag.x,y:e.clientY-drag.y};transform();}});
         $('stage').addEventListener('pointerup',()=>drag=null);$('stage').addEventListener('pointercancel',()=>drag=null);
         document.addEventListener('keydown',e=>{if($('modal').hidden)return;if(e.key==='Escape')close();if(e.key==='ArrowLeft')step(-1);if(e.key==='ArrowRight')step(1);});
-        for(const k of ['search','creator','tag','mode','sort','layout'])$(k).addEventListener(k==='search'?'input':'change',render);
+        let searchTimer;
+        for(const k of filterKeys)$(k).addEventListener(k==='search'?'input':'change',()=>{page=0;clearTimeout(searchTimer);if(k==='search')searchTimer=setTimeout(render,180);else render();});
+        $('prefExport').onclick=()=>{
+            const payload=JSON.stringify({format:'patreon-gallery-preferences',version:1,preferences,filters:read('filters',{}),last:read('last',null)},null,2);
+            const url=URL.createObjectURL(new Blob([payload],{type:'application/json'})),a=make('a');a.href=url;a.download='Patreon-gallery-preferences.json';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
+        };
+        $('prefImport').onclick=()=>$('prefFile').click();
+        $('prefFile').onchange=async e=>{
+            try{
+                const f=e.target.files[0];if(!f)return;if(f.size>10000000)throw new Error('Záloha je příliš velká');
+                const value=JSON.parse(await f.text());if(value?.format!=='patreon-gallery-preferences'||value.version!==1||!value.preferences||typeof value.preferences!=='object')throw new Error('Neplatná záloha');
+                const allowed=new Map(all.flatMap(p=>[[id(p),p],[legacyId(p),p]]));let count=0;
+                for(const [k,v] of Object.entries(value.preferences)){if(!allowed.has(k)||!v||typeof v!=='object')continue;const post=allowed.get(k);if(!post)continue;preferences[id(post)]={favorite:v.favorite===true,hidden:v.hidden===true,rating:Math.min(5,Math.max(0,Math.floor(Number(v.rating)||0))),tags:String(v.tags||'').slice(0,1000)};count++;}
+                put('prefs',preferences);if(value.last&&typeof value.last.id==='string'&&typeof value.last.path==='string')put('last',value.last);
+                for(const k of filterKeys)if(typeof value.filters?.[k]==='string')$(k).value=value.filters[k];page=0;render();alert('Obnoveno nastavení '+count+' příspěvků.');
+            }catch(err){alert('Import: '+err.message);}finally{e.target.value='';}
+        };
         render();
     }
 
     function buildGallery(name,posts,online=false,diagnostic='',live=false) {
-        const payload=JSON.stringify({name,posts,online,diagnostic,live}).replace(/</g,'\\u003c');
+        const payload=JSON.stringify({name,posts,online,diagnostic,live,pageSize:settings.galleryPageSize}).replace(/</g,'\\u003c');
         return `<!doctype html><html lang="cs"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' file: data:; media-src 'self' file:"><title>${escapeHtml(name)} | Patreon archiv</title>
 <style>
-*{box-sizing:border-box}body{--bg:#101217;--panel:#1b2029;--text:#edf1f7;--muted:#a4aebc;--border:#364050;--accent:#77b7ff;margin:0;background:var(--bg);color:var(--text);font:15px system-ui,sans-serif}body.light{--bg:#eef2f6;--panel:white;--text:#17212d;--muted:#576475;--border:#cbd5e1;--accent:#075ea9}header{position:sticky;top:0;z-index:2;background:var(--panel);padding:18px 4vw;border-bottom:1px solid var(--border)}h1{font-size:24px;margin:0 0 8px}h2{font-size:17px;margin:0 0 5px;line-height:1.35}.filters,.actions,.tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap}input,select,button,a{font:inherit}input,select,button{padding:9px 11px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px}button{cursor:pointer}button:hover{border-color:var(--accent)}a{color:var(--accent);text-decoration:none;overflow-wrap:anywhere}a:hover{text-decoration:underline}#search{flex:1;min-width:190px}.muted,#stats{color:var(--muted);font-size:13px}.grid,.mosaic,.list,.timeline{padding:20px 4vw;display:grid;gap:16px;grid-template-columns:repeat(auto-fill,minmax(255px,1fr))}.mosaic{display:block;columns:260px;column-gap:16px}.mosaic article{break-inside:avoid;margin-bottom:16px}.mosaic .thumb{height:auto;max-height:420px;object-fit:contain}.list,.timeline{grid-template-columns:1fr}.list article{display:flex}.list .thumb,.list .placeholder{width:160px;height:120px;flex-shrink:0}.timeline article{border-left:4px solid var(--accent)}.post{min-width:0;background:var(--panel);border:1px solid var(--border);border-radius:12px;overflow:hidden}.body{padding:15px;min-width:0;flex:1}.thumb{width:100%;height:220px;object-fit:contain;background:#090b10;cursor:zoom-in;display:block}.placeholder{height:120px;width:100%;display:grid;place-items:center;color:var(--muted)}.tags{color:var(--accent);font-size:12px;overflow-wrap:anywhere}.actions button,.actions select{padding:5px 8px;font-size:12px}.file{margin:8px 0}.post-detail{white-space:pre-wrap;overflow-wrap:anywhere;border-top:1px solid var(--border);margin-top:12px}.post details{margin-top:12px;font-size:13px}.post summary{cursor:pointer}#empty{text-align:center;padding:40px}#modal[hidden],#empty[hidden]{display:none}#modal{position:fixed;inset:0;background:#08090dee;z-index:9;display:flex;flex-direction:column;color:white}.tools{padding:10px;background:#1a202b}#stage{flex:1;min-height:0;overflow:hidden;display:flex;align-items:center;justify-content:center;touch-action:none}#stage img{max-width:95%;max-height:96%;object-fit:contain;cursor:grab}#stage img.native{max-width:none;max-height:none}#stage video{max-width:95%;max-height:96%}#stage audio{width:min(90%,650px)}#slideTitle{flex:1;min-width:130px}#interval{width:65px}@media(max-width:600px){header{position:relative}.grid{grid-template-columns:1fr}.list .thumb{width:90px}.tools button{padding:5px}}
-</style></head><body><header><h1>${escapeHtml(name)}</h1><p id="stats"></p><div class="filters"><input id="search" placeholder="Hledat název, tag, text, komentář, přílohu…"><select id="creator" aria-label="Autor"><option value="">Všichni autoři</option></select><select id="tag" aria-label="Tag"><option value="">Všechny tagy</option></select><select id="mode" aria-label="Filtr"><option value="">Vše</option><option value="favorites">Oblíbené</option><option value="hidden">Skryté</option></select><select id="sort" aria-label="Řazení"><option value="newest">Nejnovější</option><option value="oldest">Nejstarší</option><option value="title">Název</option><option value="rating">Hodnocení</option></select><select id="layout" aria-label="Zobrazení"><option value="grid">Mřížka</option><option value="list">Seznam</option><option value="mosaic">Mozaika</option><option value="timeline">Časová osa</option></select><button id="theme">Světlý / tmavý</button><button id="resume">Pokračovat v prohlížení</button></div></header>
-<main id="grid" class="grid"></main><p id="empty" hidden>Žádné odpovídající příspěvky.</p><div id="modal" hidden><div class="tools"><strong id="slideTitle"></strong><button id="prev">◀</button><button id="next">▶</button><button id="minus">−</button><button id="plus">+</button><button id="fit">Přizpůsobit</button><button id="native">100 %</button><button id="full">Celá obrazovka</button><label>Interval <input id="interval" type="number" min="1" value="5"></label><button id="play">Prezentace</button><a id="origin" target="_blank" rel="noopener">Příspěvek</a><button id="close">Zavřít ×</button></div><div id="stage"></div></div>
+*{box-sizing:border-box}body{--bg:#101217;--panel:#1b2029;--text:#edf1f7;--muted:#a4aebc;--border:#364050;--accent:#77b7ff;margin:0;background:var(--bg);color:var(--text);font:15px system-ui,sans-serif}body.light{--bg:#eef2f6;--panel:white;--text:#17212d;--muted:#576475;--border:#cbd5e1;--accent:#075ea9}header{position:sticky;top:0;z-index:2;background:var(--panel);padding:18px 4vw;border-bottom:1px solid var(--border)}h1{font-size:24px;margin:0 0 8px}h2{font-size:17px;margin:0 0 5px;line-height:1.35}.filters,.actions,.tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap}input,select,button,a{font:inherit}input,select,button{padding:9px 11px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px}button{cursor:pointer}button:hover{border-color:var(--accent)}a{color:var(--accent);text-decoration:none;overflow-wrap:anywhere}a:hover{text-decoration:underline}#search{flex:1;min-width:190px}.muted,#stats{color:var(--muted);font-size:13px}.grid,.mosaic,.list,.timeline{padding:20px 4vw;display:grid;gap:16px;grid-template-columns:repeat(auto-fill,minmax(255px,1fr))}.mosaic{display:block;columns:260px;column-gap:16px}.mosaic article{break-inside:avoid;margin-bottom:16px}.mosaic .thumb{height:auto;max-height:420px;object-fit:contain}.list,.timeline{grid-template-columns:1fr}.list article{display:flex}.list .thumb,.list .placeholder{width:160px;height:120px;flex-shrink:0}.timeline article{border-left:4px solid var(--accent)}.post{min-width:0;background:var(--panel);border:1px solid var(--border);border-radius:12px;overflow:hidden}.body{padding:15px;min-width:0;flex:1}.thumb{width:100%;height:220px;object-fit:contain;background:#090b10;cursor:zoom-in;display:block}.placeholder{height:120px;width:100%;display:grid;place-items:center;color:var(--muted)}.tags{color:var(--accent);font-size:12px;overflow-wrap:anywhere}.actions button,.actions select{padding:5px 8px;font-size:12px}.file{margin:8px 0}.post-detail{white-space:pre-wrap;overflow-wrap:anywhere;border-top:1px solid var(--border);margin-top:12px}.post details{margin-top:12px;font-size:13px}.post summary{cursor:pointer}#empty{text-align:center;padding:40px}#modal[hidden],#empty[hidden]{display:none}#modal{position:fixed;inset:0;background:#08090dee;z-index:9;display:flex;flex-direction:column;color:white}.tools{padding:10px;background:#1a202b}#stage{flex:1;min-height:0;overflow:hidden;display:flex;align-items:center;justify-content:center;touch-action:none}#stage img{max-width:95%;max-height:96%;object-fit:contain;cursor:grab}#stage img.native{max-width:none;max-height:none}#stage video{max-width:95%;max-height:96%}#stage audio{width:min(90%,650px)}#slideTitle{flex:1;min-width:130px}#interval{width:65px}.pagination{display:flex;gap:12px;justify-content:center;align-items:center;padding:15px}.status{font-size:12px;margin:4px 0}.status.good{color:#69bd88}.status.warn{color:#e5a84c}button:disabled{opacity:.5;cursor:default}@media(max-width:600px){header{position:relative}.grid{grid-template-columns:1fr}.list .thumb{width:90px}.tools button{padding:5px}}
+</style></head><body><header><h1>${escapeHtml(name)}</h1><p id="stats"></p><div class="filters"><input id="search" placeholder="Hledat název, tag, text, komentář, přílohu…"><select id="creator" aria-label="Autor"><option value="">Všichni autoři</option></select><select id="tag" aria-label="Tag"><option value="">Všechny tagy</option></select><select id="mode" aria-label="Filtr"><option value="">Vše</option><option value="favorites">Oblíbené</option><option value="hidden">Skryté</option></select><input id="dateFrom" type="date" aria-label="Od data"><input id="dateTo" type="date" aria-label="Do data"><select id="typeFilter" aria-label="Typ souboru"><option value="">Všechny typy</option><option value="image">Obrázky</option><option value="audio">Audio</option><option value="video">Video</option><option value="file">Přílohy</option></select><select id="statusFilter" aria-label="Stav archivace"><option value="">Všechny stavy</option><option value="complete">Dokončené</option><option value="incomplete">Nedokončené / nedostupné</option></select><select id="sort" aria-label="Řazení"><option value="newest">Nejnovější</option><option value="oldest">Nejstarší</option><option value="title">Název</option><option value="rating">Hodnocení</option></select><select id="layout" aria-label="Zobrazení"><option value="grid">Mřížka</option><option value="list">Seznam</option><option value="mosaic">Mozaika</option><option value="timeline">Časová osa</option></select><button id="theme">Světlý / tmavý</button><button id="resume">Pokračovat v prohlížení</button><button id="prefExport">Export hodnocení</button><button id="prefImport">Import hodnocení</button><input id="prefFile" type="file" accept=".json,application/json" hidden></div></header>
+<main id="grid" class="grid"></main><nav class="pagination"><button id="pagePrev">◀ Předchozí strana</button><span id="pageInfo"></span><button id="pageNext">Další strana ▶</button></nav><p id="empty" hidden>Žádné odpovídající příspěvky.</p><div id="modal" hidden><div class="tools"><strong id="slideTitle"></strong><button id="prevPost" title="Předchozí příspěvek">◀◀</button><button id="prev">◀</button><button id="next">▶</button><button id="nextPost" title="Další příspěvek">▶▶</button><button id="minus">−</button><button id="plus">+</button><button id="fit">Přizpůsobit</button><button id="native">100 %</button><button id="full">Celá obrazovka</button><label>Interval <input id="interval" type="number" min="1" value="5"></label><button id="play">Prezentace</button><a id="origin" target="_blank" rel="noopener">Příspěvek</a><button id="close">Zavřít ×</button></div><div id="stage"></div></div>
 <script id="catalog" type="application/json">${payload}</script><script>(${galleryRuntime.toString()})();</script></body></html>`;
     }
     function buildDriveCatalog(){
@@ -2782,9 +3266,9 @@
         rows.sort((a,b)=>b.date.localeCompare(a.date));
         return `<!doctype html><html lang="cs"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>Patreon – Google Disk</title><style>body{background:#12151b;color:#e8eef8;font:16px system-ui;max-width:980px;margin:2rem auto;padding:0 1rem}a{color:#8acbff;overflow-wrap:anywhere}details{background:#202631;padding:1rem;margin:.5rem 0;border-radius:.5rem}summary{cursor:pointer}li{margin:.5rem 0}</style><h1>Patreon – online katalog</h1><p>${rows.length} příspěvků z historie tohoto prohlížeče. Odkazy vyžadují přístup k souborům na Google Disku.</p>${rows.map(r=>r.html).join('')}</html>`;
     }
-    async function openDriveCatalog(){
+    async function openDriveCatalog(tab=null){
         if(!driveEnabled()||!validDrivePair(drivePair)||STATE.isRunning||galleryBusy||drivePairBusy||destinationLock){addLog('Online galerii otevři po ukončení stahování a kontroly.','warn');return;}
-        const tab=window.open('about:blank','_blank');
+        tab||=window.open('about:blank','_blank');
         if(!tab){addLog('Povol vyskakovací okna pro online galerii.','warn');return;}
         destinationLock=true;
         const pair=drivePair;
@@ -2836,7 +3320,7 @@
         const entries=Object.values(scope.posts?.[record.id]?.files||{});
         const driveIdFor=p=>entries.some(f=>f.path===p&&!f.done)?undefined:entries.find(f=>f.done&&f.path===p&&validDriveId(f.driveId))?.driveId;
         const statusFor=p=>entries.some(f=>f.path===p&&f.done)?'ok':entries.find(f=>f.path===p&&!f.done)?.integrity||'unknown';
-        return {...record,creator:scope.creator,
+        const entry=scope.posts?.[record.id];return {...record,creator:scope.creator,archiveStatus:entry?.complete?'complete':entry?.status||'partial',comments:undefined,
             htmlDriveId:driveIdFor(record.htmlPostPath),htmlStatus:statusFor(record.htmlPostPath),
             htmlPostPath:mapPath(record.htmlPostPath),
             images:(record.images||[]).filter(f=>validPath(f.relativePath)).map(f=>({...f,relativePath:mapPath(f.relativePath),driveId:driveIdFor(f.relativePath),integrity:statusFor(f.relativePath),archivePath:scope.folder+'/'+f.relativePath,origUrl:undefined})),
@@ -2881,9 +3365,8 @@
         updateHUDStatus('Ukládám galerie a katalog…');
         if(STATE.isRunning&&STATE.shouldStop)return false;
         const cloud=driveEnabled();
-        // Catalog is the recovery checkpoint; save it before optional gallery rendering.
-        let result=await saveArchiveText(JSON.stringify({schema:2,creator:STATE.creatorName,scope:activeScope},null,2),STATE.baseFolder+'/catalog.json','application/json');
-        if(!result.ok)throw new Error('Zápis catalog.json selhal: '+(result.error||'neznámá chyba'));
+        // Catalog is committed independently by saveCatalogCheckpoint.
+        let result;
         if(STATE.isRunning&&STATE.shouldStop)return false;
         const own=STATE.galleryCatalog.map(p=>galleryRecord(p,activeScope,false));
         // Live gallery uses lazy, private GAS requests. Manual exports embed bounded thumbnails.
@@ -2892,12 +3375,12 @@
         result=await saveArchiveText(buildGallery(STATE.creatorName,own,cloud,diagnostic),STATE.baseFolder+'/gallery.html');
         if(!result.ok)throw new Error('Zápis vlastní galerie selhal: '+(result.error||'neznámá chyba'));
         if(!settings.centralGallery)return true;
-        if(!cloud&&typeof GM_listValues==='function')for(const k of GM_listValues()){
+        if(!cloud&&GM_getValue(LEGACY_ROOT_KEY,'')===rootId&&typeof GM_listValues==='function')for(const k of GM_listValues()){
             const m=k.match(/^patreon_catalog_(.+)_(Patreon\/[^/]+)$/);if(!m)continue;
-            const catalog=GM_getValue(k,[]);if(Array.isArray(catalog))migrateCatalog(scopeFor(m[1],m[2],'local'),catalog);
+            const catalog=GM_getValue(k,[]);if(Array.isArray(catalog))migrateCatalog(scopeFor(m[1],m[2],archiveTarget()),catalog);
         }
         persistArchive();
-        const all=Object.values(archive.scopes).filter(s=>validPath(s.folder)&&(s.target||'local')===archiveTarget()).flatMap(scope=>Object.values(scope.posts).filter(p=>p.record).map(p=>galleryRecord(p.record,scope,true)));
+        const all=Object.values(archive.scopes).filter(s=>validPath(s.folder)&&s.target===archiveTarget()).flatMap(scope=>Object.values(scope.posts).filter(p=>p.record).map(p=>galleryRecord(p.record,scope,true)));
         const embedded=new Map(own.flatMap(p=>[...p.images,...p.attachments]).filter(f=>f.embeddedThumb).map(f=>[f.archivePath,f.embeddedThumb]));
         for(const p of all)for(const f of [...p.images,...p.attachments])if(embedded.has(f.archivePath))f.embeddedThumb=embedded.get(f.archivePath);
         if(STATE.isRunning&&STATE.shouldStop)return false;
