@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Patreon Downloader & Offline Gallery
 // @namespace    https://patreon.com/
-// @version      2.6.0
+// @version      2.7.0
 // @description  Stahuje posty, plná rozlišení obrázků, přílohy a vytváří offline HTML galerii s moderním lightboxem ve stylu Patreonu.
 // @author       Kamdar
 // @match        https://www.patreon.com/*
@@ -73,7 +73,7 @@
         result.retries=Math.min(4,Math.max(0,Math.floor(result.retries)||0));
         result.delayBetweenPosts=Math.min(60,Math.max(.5,Number(result.delayBetweenPosts)||1.5));
         result.galleryEvery=Math.min(100,Math.max(1,Math.floor(result.galleryEvery)||25));
-        result.galleryPageSize=Math.min(200,Math.max(30,Math.floor(result.galleryPageSize)||100));
+        result.galleryPageSize=result.galleryPageSize===0?0:Math.min(500,Math.max(10,Math.floor(result.galleryPageSize)||100));
         return result;
     }
     function newProfileSettings(creator){
@@ -1649,7 +1649,7 @@
                     <div style="display:flex;gap:4px"><input type="date" id="pdl-dateFrom" class="pdl-input" style="min-width:0;width:50%"><input type="date" id="pdl-dateTo" class="pdl-input" style="min-width:0;width:50%"></div>
                     </div></details><details class="pdl-section"><summary>Pokročilé nastavení</summary><div class="pdl-input-group"><label>Struktura nových souborů</label>
                     <select id="pdl-layout" class="pdl-input"><option value="legacy">Původní (podle typu)</option><option value="post">Každý příspěvek zvlášť</option><option value="year">Podle roku a typu</option><option value="flat">Vše v jedné složce</option></select>
-                    <label>Opakování přenosu</label><input id="pdl-retries" class="pdl-input" type="number" min="0" max="4"><label>Prodleva mezi příspěvky (s)</label><input id="pdl-delayBetweenPosts" class="pdl-input" type="number" min="0.5" max="60" step="0.5"><label>Externí odkazy</label><select id="pdl-externalLinks" class="pdl-input"><option value="ask">Povolit až po potvrzení (mimo Patreon)</option><option value="off">Pouze Patreon a jeho CDN</option><option value="allow">HTTPS odkazy (bez přihlášení)</option></select><label class="pdl-checkbox-label"><input id="pdl-dlComments" type="checkbox"> Komentáře včetně dostupných dalších stránek</label><label class="pdl-checkbox-label"><input id="pdl-notifyDone" type="checkbox"> Upozornit na dokončení archivace</label><label>Počet položek galerie na stránku</label><input id="pdl-galleryPageSize" class="pdl-input" type="number" min="30" max="200">
+                    <label>Opakování přenosu</label><input id="pdl-retries" class="pdl-input" type="number" min="0" max="4"><label>Prodleva mezi příspěvky (s)</label><input id="pdl-delayBetweenPosts" class="pdl-input" type="number" min="0.5" max="60" step="0.5"><label>Externí odkazy</label><select id="pdl-externalLinks" class="pdl-input"><option value="ask">Povolit až po potvrzení (mimo Patreon)</option><option value="off">Pouze Patreon a jeho CDN</option><option value="allow">HTTPS odkazy (bez přihlášení)</option></select><label class="pdl-checkbox-label"><input id="pdl-dlComments" type="checkbox"> Komentáře včetně dostupných dalších stránek</label><label class="pdl-checkbox-label"><input id="pdl-notifyDone" type="checkbox"> Upozornit na dokončení archivace</label><label>Počet položek galerie na stránku</label><input id="pdl-galleryPageSize" class="pdl-input" type="number" min="0" max="500" title="0 = všechny příspěvky; 10–500 = počet na stránku">
                     <label class="pdl-checkbox-label"><input id="pdl-dlAV" type="checkbox"> Video a audio (přímé soubory)</label>
                     <label>Průběžná galerie – po kolika příspěvcích</label><input id="pdl-galleryEvery" class="pdl-input" type="number" min="1" max="100">
                     <label class="pdl-checkbox-label"><input id="pdl-centralGallery" type="checkbox"> Centrální galerie všech autorů</label>
@@ -1695,12 +1695,12 @@
                 <details class="pdl-section"><summary>Souběžná stahování</summary><div id="pdl-sessions" style="font-size:11px;white-space:pre-line;color:#b9c1cd"></div><label>Společný limit galerií (1–6)</label><input id="pdl-parallel-limit" class="pdl-input" type="number" min="1" max="6" step="1"><button class="pdl-btn pdl-btn-secondary" id="pdl-sessions-refresh">Obnovit přehled</button></details>
                 <div class="pdl-actions">
                     <button class="pdl-btn pdl-btn-secondary" id="pdl-audit">Hloubková kontrola</button><button class="pdl-btn pdl-btn-secondary" id="pdl-failures">Chyby a fronta</button>
-                    <button class="pdl-btn pdl-btn-secondary" id="pdl-gallery-now">Uložit galerii nyní</button>
+                    <button class="pdl-btn pdl-btn-secondary" id="pdl-gallery-now">Uložit galerii nyní</button><button class="pdl-btn pdl-btn-secondary" id="pdl-rebuild-html">Přegenerovat HTML archiv</button>
                     <button class="pdl-btn pdl-btn-secondary" id="pdl-log-open">Celý log</button>
                     <button class="pdl-btn pdl-btn-secondary" id="pdl-log-copy">Kopírovat log</button>
                 </div>
                 <div class="pdl-logs" id="pdl-logs">
-                    <div class="pdl-log-line pdl-log-info">[Systém] Skript připraven (v2.6.0). Klikněte na Spustit.</div>
+                    <div class="pdl-log-line pdl-log-info">[Systém] Skript připraven (v2.7.0). Klikněte na Spustit.</div>
                 </div>
             </div>
         `;
@@ -1786,6 +1786,7 @@
         startBtn.disabled=true;
         configureCompact();
         document.getElementById('pdl-gallery-now').onclick=()=>STATE.isRunning?requestGalleryNow():lockedArchive(requestGalleryNow);
+        document.getElementById('pdl-rebuild-html').onclick=()=>{if(!STATE.isRunning&&!galleryBusy&&!destinationLock&&!drivePairBusy)lockedArchive(requestHtmlRebuild);};
         document.getElementById('pdl-log-open').onclick=openFullLog;
         document.getElementById('pdl-log-copy').onclick=copyFullLog;
         restoreRoot().finally(()=>{if(!STATE.isRunning)startBtn.disabled=false;});
@@ -2225,6 +2226,59 @@
             galleryRequested=true;await saveGalleryCheckpoint(true);
         }catch(e){addLog('Galerie: '+e.message,'error');}
         finally{destinationLock=false;}
+    }
+    function rebuildablePost(entry){
+        const p=entry?.record;
+        if(!p||typeof p.contentHtml!=='string'||typeof p.title!=='string'||!Array.isArray(p.images)||!Array.isArray(p.attachments)||!Array.isArray(p.tags)||!validPath(p.htmlPostPath)||!p.htmlPostPath.toLowerCase().endsWith('.html'))return false;
+        if([...p.images,...p.attachments].some(f=>!f||!validPath(f.relativePath)))return false;
+        if((Number(p.commentsCount)||0)>0&&(!Array.isArray(p.comments)||p.comments.length<Number(p.commentsCount)))return false;
+        return (Array.isArray(p.comments)&&p.comments.every(c=>c&&typeof c.author==='string'&&typeof c.body==='string'))||!p.commentsText&&!p.commentsCount;
+    }
+    async function rebuildScopeHtml(scope,onProgress=()=>{}){
+        let upgraded=0,skipped=0,failed=0,finished=0;
+        const posts=Object.values(scope.posts);
+        for(const entry of posts){
+            try{
+                if(!rebuildablePost(entry)){skipped++;continue;}
+                const p=entry.record,oldPath=p.htmlPostPath;
+                const pair=Object.entries(entry.files||{}).find(([key,f])=>f?.path===oldPath&&f.done&&f.sha256&&(/^(?:html:|html$|legacy:html|post:)/.test(key)||key==='html'));
+                // Only overwrite HTML that still matches the archived bytes. Manual changes and
+                // legacy unverified records are deliberately left in place.
+                if(!pair){skipped++;continue;}
+                const [key,prior]=pair,path=scope.folder+'/'+oldPath;
+                const actual=driveEnabled()?await checkDrive(path,{size:prior.size,sha256:prior.sha256}):await checkDisk(path,{size:prior.size,sha256:prior.sha256},true);
+                if(!actual){skipped++;continue;}
+                const html=buildOfflinePostHtml(p,p.comments||[],entry.files);
+                const result=await saveArchiveText(html,path);
+                if(!result.ok)throw new Error(result.error||'HTML nebylo uloženo');
+                const newPath=result.actualPath?.startsWith(scope.folder+'/')?result.actualPath.slice(scope.folder.length+1):oldPath;
+                if(newPath!==oldPath){entry.fileVersions||=[];entry.fileVersions.push({...prior,archived:true});}
+                p.htmlPostPath=newPath;entry.files[key]={...prior,path:newPath,done:true,size:result.size,sha256:result.sha256,lastModified:result.lastModified??null,verified:result.verified||'sha256',...(result.driveId?{driveId:result.driveId}:{})};
+                entry.files[key].signature=await fingerprint(['html-2.7',driveEnabled()?'drive':'local',entry.fingerprint,p.images.map(x=>x.relativePath),p.attachments.map(x=>x.relativePath),!!p.commentsComplete,driveEnabled()?Object.values(entry.files).filter(f=>f.done&&f.path!==newPath).map(f=>[f.path,f.driveId]).sort():null]);
+                scope.catalogDirty=true;entry.updatedAt=new Date().toISOString();
+                GM_setValue(scopeStorageKey(archiveKey(scope.creator,scope.folder,scope.target)),scope);
+                upgraded++;
+            }catch(e){failed++;addLog('Regenerace '+(entry?.record?.title||'příspěvku')+': '+e.message,'warn');}
+            finally{finished++;onProgress(finished,posts.length);}
+        }
+        return {upgraded,skipped,failed};
+    }
+    async function requestHtmlRebuild(){
+        if(STATE.isRunning||galleryBusy||drivePairBusy||destinationLock)return;
+        getCreatorInfo();if(!STATE.creatorName||!validPath(STATE.baseFolder))throw new Error('Otevři stránku konkrétního autora.');
+        if(!confirm('Přegenerovat ověřené HTML příspěvky a galerii autora '+STATE.creatorName+' z existujícího katalogu? Původní obrázky, přílohy ani videa se nebudou stahovat z Patreonu. Neúplné a ručně změněné HTML soubory zůstanou beze změny.'))return;
+        destinationLock=true;STATE.shouldStop=false;
+        try{
+            if(driveEnabled())await assertDriveReady();else await assertLocalReady(STATE.baseFolder);
+            activeScope=scopeFor(STATE.creatorName,STATE.baseFolder);
+            await readScopeCatalog(activeScope);
+            const summary=await rebuildScopeHtml(activeScope,(n,total)=>updateHUDStatus('Regenerace HTML '+n+' / '+total,total?100*n/total:100));
+            await saveCatalogCheckpoint(activeScope,true);
+            STATE.galleryCatalog=Object.values(activeScope.posts).map(p=>p.record).filter(Boolean);
+            await generateAndSaveGallery();
+            const msg='HTML: '+summary.upgraded+' obnoveno, '+summary.skipped+' zachováno, '+summary.failed+' chyb.';
+            updateHUDStatus(msg,100);addLog(msg,summary.failed?'warn':'success');
+        }finally{destinationLock=false;}
     }
     async function readPostMetadata(post){
         try{
@@ -2943,7 +2997,7 @@
         if(settings.dlPostsHtml){
             const key='html';required.add(key);
             const prior=activePost.files[key]||(old?.htmlPostPath?{path:old.htmlPostPath,legacy:true}:null);
-            const htmlSig=await fingerprint(['html-2.5',driveEnabled()?'drive':'local',fp,postRecord.images.map(x=>x.relativePath),postRecord.attachments.map(x=>x.relativePath),commentResult.complete,driveEnabled()?Object.values(activePost.files).filter(f=>f.done&&f.path!==htmlPath).map(f=>[f.path,f.driveId]).sort():null]);
+            const htmlSig=await fingerprint(['html-2.7',driveEnabled()?'drive':'local',fp,postRecord.images.map(x=>x.relativePath),postRecord.attachments.map(x=>x.relativePath),commentResult.complete,driveEnabled()?Object.values(activePost.files).filter(f=>f.done&&f.path!==htmlPath).map(f=>[f.path,f.driveId]).sort():null]);
             try{
                 const cached=await reuseFile(key,prior,forceAll||prior?.signature!==htmlSig||prior?.path!==htmlPath);
                 if(!cached){
@@ -2972,9 +3026,51 @@
     // =========================================================================
     // 10. GENERÁTOR SAMOSTATNÉHO OFFLINE POSTU (HTML S KOMENTÁŘI)
     // =========================================================================
-    function buildOfflinePostHtml(post, comments) {
+    function standalonePostRuntime(){
+        const $=id=>document.getElementById(id),items=[...document.querySelectorAll('.post-thumb')],modal=$('postViewer'),stage=$('postStage'),img=$('postImage'),strip=$('postStrip');
+        let index=0,zoom=1,pan={x:0,y:0},drag=null,trigger=null,timer=null,ignore=0;
+        function transform(){img.style.transform='translate('+pan.x+'px,'+pan.y+'px) scale('+zoom+')';}
+        function show(n){
+            if(!items.length)return;if(modal.hidden)trigger=document.activeElement;
+            index=(n+items.length)%items.length;zoom=1;pan={x:0,y:0};img.classList.remove('native');
+            const item=items[index],thumb=item.querySelector('img');img.src=thumb.getAttribute('src');img.alt=thumb.alt||'Obrázek';
+            $('postOrigin').href=img.src;$('postCounter').textContent=(index+1)+' / '+items.length;$('postDims').textContent='';modal.hidden=false;document.body.style.overflow='hidden';transform();
+            for(const [i,b] of [...strip.children].entries())b.classList.toggle('selected',i===index);
+            strip.children[index]?.scrollIntoView?.({block:'nearest',inline:'nearest'});
+        }
+        function close(){clearInterval(timer);timer=null;$('postPlay').textContent='Prezentace';if(document.fullscreenElement===modal)document.exitFullscreen?.();modal.hidden=true;img.removeAttribute('src');document.body.style.overflow='';trigger?.focus?.({preventScroll:true});}
+        img.addEventListener('load',()=>{$('postDims').textContent=img.naturalWidth+' × '+img.naturalHeight+' px';});
+        img.addEventListener('error',()=>{$('postDims').textContent='Obrázek nelze načíst';});
+        for(const [i,item] of items.entries()){item.onclick=()=>show(i);const b=document.createElement('button'),t=item.querySelector('img').cloneNode();t.removeAttribute('id');b.append(t);b.type='button';b.setAttribute('aria-label','Obrázek '+(i+1));b.onclick=()=>show(i);strip.append(b);}
+        $('postClose').onclick=close;$('postPrev').onclick=()=>show(index-1);$('postNext').onclick=()=>show(index+1);
+        $('postPlus').onclick=()=>{zoom=Math.min(8,zoom*1.25);transform();};$('postMinus').onclick=()=>{zoom=Math.max(.2,zoom/1.25);transform();};
+        $('postFit').onclick=()=>{zoom=1;pan={x:0,y:0};img.classList.remove('native');transform();};$('postNative').onclick=()=>{img.classList.toggle('native');zoom=1;pan={x:0,y:0};transform();};
+        $('postFull').onclick=()=>document.fullscreenElement?document.exitFullscreen?.():modal.requestFullscreen?.();
+        $('postPlay').onclick=()=>{if(timer){clearInterval(timer);timer=null;$('postPlay').textContent='Prezentace';}else{timer=setInterval(()=>show(index+1),5000);$('postPlay').textContent='Zastavit';}};
+        modal.onclick=e=>{if(Date.now()>ignore&&(e.target===stage||e.target===modal))close();};
+        stage.addEventListener('wheel',e=>{e.preventDefault();zoom=Math.max(.2,Math.min(8,zoom*(e.deltaY<0?1.12:.9)));transform();},{passive:false});
+        img.ondblclick=()=>{zoom=zoom===1?2:1;pan={x:0,y:0};transform();};
+        img.onpointerdown=e=>{drag={x:e.clientX,y:e.clientY,px:pan.x,py:pan.y,touch:e.pointerType==='touch'};img.setPointerCapture?.(e.pointerId);};
+        img.onpointermove=e=>{if(!drag)return;if(!drag.touch||zoom!==1){pan={x:drag.px+e.clientX-drag.x,y:drag.py+e.clientY-drag.y};transform();}};
+        img.onpointerup=e=>{if(drag&&Math.abs(e.clientX-drag.x)+Math.abs(e.clientY-drag.y)>5){ignore=Date.now()+350;if(drag.touch&&zoom===1&&Math.abs(e.clientX-drag.x)>60)show(index+(e.clientX-drag.x>0?-1:1));}drag=null;};img.onpointercancel=()=>drag=null;
+        document.addEventListener('keydown',e=>{if(modal.hidden)return;if(e.key==='Escape')close();if(e.key==='ArrowLeft')show(index-1);if(e.key==='ArrowRight')show(index+1);});
+        const comments=$('postCommentSearch');if(comments)comments.addEventListener('input',()=>{const norm=x=>String(x).normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase(),terms=norm(comments.value).trim().split(/\s+/).filter(Boolean);for(const node of document.querySelectorAll('.comment-item'))node.hidden=!terms.every(t=>norm(node.textContent).includes(t));});
+    }
+    function safePostMarkup(html){
+        const raw=String(html||'');
+        if(!document.createElement)return escapeHtml(raw.replace(/<[^>]*>/g,' '));
+        const template=document.createElement('template');template.innerHTML=raw;
+        const allowed=new Set(['P','DIV','SPAN','BR','B','STRONG','I','EM','U','S','DEL','H1','H2','H3','H4','H5','H6','BLOCKQUOTE','UL','OL','LI','PRE','CODE','HR','TABLE','THEAD','TBODY','TR','TH','TD','A','SUP','SUB']);
+        for(const e of [...template.content.querySelectorAll('*')]){
+            if(!allowed.has(e.tagName)){if(['SCRIPT','STYLE','IFRAME','OBJECT','EMBED','FORM','META','BASE','LINK','SVG','MATH','TEMPLATE','IMG','VIDEO','AUDIO'].includes(e.tagName))e.remove();else e.replaceWith(...e.childNodes);continue;}
+            for(const a of [...e.attributes])if(!(e.tagName==='A'&&a.name==='href')&&!['colspan','rowspan','title'].includes(a.name))e.removeAttribute(a.name);
+            if(e.tagName==='A'&&e.hasAttribute('href')){const href=e.getAttribute('href').trim();if(!href||/[\u0000-\u001f]/.test(href)||/^(?:\/\/|\\|[a-z][a-z0-9+.-]*:)/i.test(href)&&!/^https?:\/\//i.test(href))e.removeAttribute('href');else if(/^https?:\/\//i.test(href)){e.setAttribute('target','_blank');e.setAttribute('rel','noopener noreferrer');}}
+        }
+        return template.innerHTML;
+    }
+    function buildOfflinePostHtml(post, comments, knownFiles=activePost?.files||{}) {
         if(driveEnabled()){
-            const files=Object.values(activePost?.files||{});
+            const files=Object.values(knownFiles);
             const template=document.createElement('template');template.innerHTML=String(post.contentHtml||'');const parsed=template.content;
             for(const e of parsed.querySelectorAll('script,style,iframe,object,embed,img,video,audio'))e.remove();
             for(const e of parsed.querySelectorAll('p,div,li,br,h1,h2,h3,blockquote'))e.append(document.createTextNode('\n'));
@@ -2987,11 +3083,13 @@
             }
             return `<!doctype html><html lang="cs"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>${escapeHtml(post.title)}</title><style>body{max-width:820px;margin:2rem auto;padding:0 1rem;font:16px system-ui;background:#101217;color:#edf1f7}a{color:#77b7ff;overflow-wrap:anywhere}p{white-space:pre-wrap;overflow-wrap:anywhere}li{margin:.5rem 0}</style><h1>${escapeHtml(post.title)}</h1><p>${escapeHtml(post.date)}</p><p>${escapeHtml(parsed.textContent.trim())}</p><p>Pro zobrazení obrázků a interaktivní galerie otevři Online katalog v downloaderu. Tento HTML soubor případně stáhni a otevři v běžném prohlížeči.</p><h2>Soubory na Google Disku</h2><ul>${links.join('')}</ul><h2>Komentáře (${comments.length})</h2>${comments.map(c=>'<p><strong>'+escapeHtml(c.author)+'</strong>\n'+escapeHtml(c.body)+'</p>').join('')}</html>`;
         }
+        const postImages=[...new Map([...post.images,...post.attachments.filter(f=>/\.(jpe?g|png|gif|webp|avif|bmp|tiff?)$/i.test(f.relativePath||''))].filter(f=>validPath(f.relativePath)).map(f=>[f.relativePath,f])).values()];
+        const nonce=(globalThis.crypto?.randomUUID?.()||String(Date.now())+Math.random()).replace(/[^a-zA-Z0-9]/g,'');
         return `<!DOCTYPE html>
 <html lang="cs">
 <head>
     <meta charset="UTF-8">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src file: 'self'; media-src file: 'self'">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; img-src file: 'self'; media-src file: 'self'; form-action 'none'; base-uri 'none'">
     <title>${escapeHtml(post.title)} | Patreon Offline</title>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <style>
@@ -3015,7 +3113,7 @@
             justify-content: center;
         }
         .container {
-            max-width: 820px;
+            max-width: 1050px;
             width: 100%;
             display: flex;
             flex-direction: column;
@@ -3078,11 +3176,9 @@
             line-height: 1.6;
             color: #e5e7eb;
         }
-        .post-gallery {
-            display: flex;
-            flex-direction: column;
-            gap: 16px;
-        }
+        .post-gallery {display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,140px),1fr));gap:7px;}
+        .post-thumb {display:block;border:1px solid var(--surface-border);background:#08090d;padding:0;border-radius:8px;cursor:zoom-in;overflow:hidden;min-width:0;}
+        .post-thumb img {height:140px;object-fit:contain;display:block;}
         .post-gallery img {
             width: 100%;
             border-radius: 12px;
@@ -3159,6 +3255,7 @@
             line-height: 1.4;
             white-space: pre-wrap;
         }
+        [hidden]{display:none!important}.post-card{padding:16px;gap:12px}.post-card details{border:1px solid var(--surface-border);border-radius:8px;padding:10px}.post-card summary{cursor:pointer;font-weight:650;margin-bottom:8px}.post-content img{max-width:100%;height:auto}.post-gallery img{border:0;border-radius:0}.comment-avatar{display:none}.post-card input,.post-card button,#postViewer button{font:inherit;background:#14151a;color:#eee;border:1px solid #444;border-radius:6px;padding:5px 8px}#postCommentSearch{width:100%;margin-bottom:8px}#postViewer{position:fixed;inset:0;z-index:100;background:#08090dee;display:flex;flex-direction:column;color:#eee}#postViewer .tools{padding:6px;background:#1a202b;display:flex;gap:6px;align-items:center;flex-wrap:wrap}#postViewer a{color:#77b7ff}#postStage{flex:1;min-height:0;overflow:hidden;display:flex;align-items:center;justify-content:center;touch-action:none}#postImage{max-width:95%;max-height:96%;object-fit:contain;cursor:grab;user-select:none;-webkit-user-drag:none}#postImage.native{max-width:none;max-height:none}#postStrip{display:flex;gap:4px;overflow-x:auto;background:#151922;padding:4px}#postStrip button{width:66px;flex:0 0 66px;padding:1px}#postStrip button.selected{border-color:#77b7ff}#postStrip img{height:60px;width:60px;object-fit:contain} @media(max-width:600px){body{padding:8px}.post-card{padding:10px}.post-gallery{grid-template-columns:repeat(auto-fill,minmax(100px,1fr))}.post-thumb img{height:105px}}
     </style>
 </head>
 <body>
@@ -3174,28 +3271,26 @@
                 </div>
             </div>
 
-            ${post.contentHtml ? `<div class="post-content">${post.contentHtml}</div>` : ''}
+            ${post.contentHtml ? `<details open><summary>Text příspěvku</summary><div class="post-content">${safePostMarkup(post.contentHtml)}</div></details>` : ''}
 
-            ${post.images.length > 0 ? `
-                <div class="post-gallery">
-                    ${post.images.map(img => `<img src="${escapeHtml(relativeBetween(post.htmlPostPath,img.relativePath))}" alt="Obrázek" loading="lazy">`).join('')}
-                </div>
+            ${postImages.length > 0 ? `
+                <details open><summary>Obrázky (${postImages.length})</summary><div class="post-gallery">
+                    ${postImages.map((img,i) => `<button type="button" class="post-thumb" aria-label="Zvětšit obrázek ${i+1}"><img src="${escapeHtml(relativeBetween(post.htmlPostPath,img.relativePath))}" alt="${escapeHtml(img.fileName||img.name||'Obrázek '+(i+1))}" loading="lazy" decoding="async"></button>`).join('')}
+                </div></details>
             ` : ''}
 
             ${post.attachments.length > 0 ? `
-                <div class="attachments-box">
-                    <div class="attachments-title">Přílohy ke stažení (${post.attachments.length})</div>
+                <details open><summary>Přílohy ke stažení (${post.attachments.length})</summary><div class="attachments-box">
                     ${post.attachments.map(att => `
                         ${/\.(mp4|webm|mov|ogv|m4v)$/i.test(att.fileName)?`<video controls preload="none" style="max-width:100%" src="${escapeHtml(relativeBetween(post.htmlPostPath,att.relativePath))}"></video>`:/\.(mp3|wav|flac|ogg|m4a|aac)$/i.test(att.fileName)?`<audio controls preload="none" src="${escapeHtml(relativeBetween(post.htmlPostPath,att.relativePath))}"></audio>`:''}
-                        <a href="${escapeHtml(relativeBetween(post.htmlPostPath,att.relativePath))}" class="att-item" ${att.fileName.endsWith('.html') ? '' : 'download'}>
+                        <a href="${escapeHtml(relativeBetween(post.htmlPostPath,att.relativePath))}" class="att-item" ${String(att.fileName||'').endsWith('.html') ? '' : 'download'}>
                             📎 ${escapeHtml(att.name)}
                         </a>
                     `).join('')}
-                </div>
+                </div></details>
             ` : ''}
 
-            <div class="comments-section">
-                <div class="comments-header">Komentáře (${comments.length})</div>
+            <details><summary>Komentáře (${comments.length})</summary><div class="comments-section"><input id="postCommentSearch" type="search" placeholder="Hledat v komentářích…" aria-label="Hledat v komentářích">
                 ${comments.length === 0 ? '<div style="color:var(--text-muted); font-size:14px;">Žádné komentáře k tomuto postu.</div>' : ''}
                 ${comments.map(c => `
                     <div class="comment-item">
@@ -3206,9 +3301,10 @@
                         </div>
                     </div>
                 `).join('')}
-            </div>
+            </div></details>
         </div>
     </div>
+    <div id="postViewer" role="dialog" aria-modal="true" aria-label="Prohlížeč obrázků" hidden><div class="tools"><strong id="postCounter"></strong><button id="postPrev">◀</button><button id="postNext">▶</button><button id="postMinus">−</button><button id="postPlus">+</button><button id="postFit">Přizpůsobit</button><button id="postNative">100 %</button><button id="postFull">Celá obrazovka</button><button id="postPlay">Prezentace</button><span id="postDims"></span><a id="postOrigin" target="_blank" rel="noopener noreferrer">Originál</a><button id="postClose">Zavřít ×</button></div><div id="postStage"><img id="postImage" alt="Obrázek"></div><div id="postStrip"></div></div><script nonce="${nonce}">(${standalonePostRuntime.toString()})();</script>
 </body>
 </html>`;
     }
@@ -3256,36 +3352,41 @@
         const make=(tag,text,cls)=>{const e=document.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e;};
         const read=(key,d)=>{try{return JSON.parse(localStorage.getItem('pdl2:'+data.name+':'+key))??d;}catch{return d;}};
         const put=(key,v)=>{try{localStorage.setItem('pdl2:'+data.name+':'+key,JSON.stringify(v));}catch{}};
-        let preferences=read('prefs',{}),filtered=[],slides=[],position=0,zoom=1,timer=null,pan={x:0,y:0};
+        let preferences=read('prefs',{}),filtered=[],slides=[],position=0,zoom=1,timer=null,pan={x:0,y:0},detailPost=null,openTrigger=null,detailTrigger=null;
         if(!preferences||typeof preferences!=='object'||Array.isArray(preferences))preferences={};
         for(const p of all)if(!preferences[id(p)]&&preferences[legacyId(p)])preferences[id(p)]=preferences[legacyId(p)];
-        let page=Math.max(0,Number(read('page',0))||0);const pageSize=Math.min(200,Math.max(30,Number(data.pageSize)||100));
+        let page=Math.max(0,Number(read('page',0))||0),pageSize=Number(read('pageSize',data.pageSize??100));
+        if(!Number.isInteger(pageSize)||pageSize<0||pageSize>500)pageSize=100;
         const favorite=p=>!!preferences[id(p)]?.favorite;
         const hidden=p=>!!preferences[id(p)]?.hidden;
         const rating=p=>Number(preferences[id(p)]?.rating)||0;
-        function pref(p,k,v){preferences[id(p)]={...preferences[id(p)],[k]:v};put('prefs',preferences);render();}
+        function pref(p,k,v){preferences[id(p)]={...preferences[id(p)],[k]:v};put('prefs',preferences);const y=window.scrollY;render();window.scrollTo(0,y);if(detailPost)showDetail(detailPost,false);}
         function mediaType(path) {
             if(/\.(mp4|webm|mov|ogv|m4v|mkv)$/i.test(path))return 'video';
             if(/\.(mp3|wav|flac|ogg|m4a|aac)$/i.test(path))return 'audio';
             return /\.(jpg|jpeg|png|webp|gif|avif|bmp|tiff?)$/i.test(path)?'image':'file';
         }
+        const fileCache=new Map();
         function files(p){
+            if(fileCache.has(p))return fileCache.get(p);
             const seen=new Set(),out=[];
             for(const f of [...(p.images||[]),...(p.attachments||[])]){
                 if(!f.relativePath||seen.has(f.relativePath))continue;
                 seen.add(f.relativePath);out.push({...f,type:mediaType(f.relativePath)});
             }
-            return out;
+            fileCache.set(p,out);return out;
         }
+        const available=f=>!['missing','mismatch'].includes(f.integrity);
         function cloudLink(file){return /^[\w-]{10,}$/.test(file?.driveId||'')?'https://drive.google.com/file/d/'+file.driveId+'/view':'';}
         function mediaSource(node,file,thumb=false){
             const isImage=node.tagName==='IMG';
             const valid=value=>/^data:image\/(jpeg|png|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(value||'');
-            if(!data.online){if(['missing','mismatch'].includes(file.integrity)){if(isImage)node.alt='Soubor chybí nebo je poškozený';else node.title='Soubor chybí nebo je poškozený';return;}node.src=file.relativePath;return;}
+            if(isImage)node.addEventListener('error',()=>{node.alt='Obrázek nelze načíst';node.classList.add('media-error');},{once:true});
+            if(!data.online){if(!available(file)){if(isImage)node.alt='Soubor chybí nebo je poškozený';else node.title='Soubor chybí nebo je poškozený';return;}node.src=file.relativePath;return;}
             if(!isImage){node.replaceWith(make('p','Video/audio otevři odkazem Originál na Disku.'));return;}
             if(valid(file.embeddedThumb))node.src=file.embeddedThumb;
             if(!file.driveId){node.alt=file.integrity==='missing'?'Soubor chybí':'Soubor není ověřen';return;}
-            if(!data.live){node.alt='Náhled není vložen – otevři živou galerii v downloaderu.';return;}
+            if(!data.live){if(!node.src)node.alt='Náhled není vložen – otevři živou galerii v downloaderu.';return;}
             const load=async()=>{
                 const result=await privateImage(file,thumb);
                 if(!node.isConnected)return;
@@ -3295,112 +3396,183 @@
             };
             if(thumb&&observer){node._pdlLoad=load;observer.observe(node);}else queueMicrotask(load);
         }
-        function link(path,text){const a=make('a',text);a.href=path;a.target='_blank';a.rel='noopener';if(path.startsWith('https://drive.google.com/')){const wrap=make('span');wrap.append(a,document.createTextNode(' '),button('Kopírovat URL',()=>{try{if(navigator.clipboard?.writeText){navigator.clipboard.writeText(path).catch(()=>prompt('Zkopíruj adresu do nové karty:',path));}else prompt('Zkopíruj adresu do nové karty:',path);}catch{prompt('Zkopíruj adresu do nové karty:',path);}}));return wrap;}return a;}
-        function button(text,fn){const b=make('button',text);b.type='button';b.onclick=fn;return b;}
+        function link(path,text){const a=make('a',text);a.href=path;a.target='_blank';a.rel='noopener noreferrer';return a;}
+        function button(text,fn,cls){const b=make('button',text,cls);b.type='button';b.onclick=fn;return b;}
         function option(el,value,label){const o=make('option',label);o.value=value;el.append(o);}
-        [...new Set(all.map(p=>p.creator))].sort().forEach(x=>option($('creator'),x,x));
+        const cleanText=html=>{
+            const t=document.createElement('template');t.innerHTML=String(html||'');
+            for(const e of t.content.querySelectorAll('script,style,iframe,object,embed,img,video,audio'))e.remove();
+            for(const e of t.content.querySelectorAll('p,div,li,br,h1,h2,h3,blockquote'))e.append(document.createTextNode('\n'));
+            return t.content.textContent.trim();
+        };
+        const normalize=value=>String(value??'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
+        const words=value=>normalize(value).trim().split(/\s+/).filter(Boolean);
+        const titleHighlight=(element,value)=>{
+            const raw=String(value||''),terms=words($('search').value);if(!terms.length){element.textContent=raw;return;}
+            // Map normalized characters back to original UTF-16 offsets; no HTML injection.
+            let norm='',offset=0;const starts=[],ends=[];
+            for(const c of raw){const part=normalize(c);for(let n=0;n<part.length;n++){starts.push(offset);ends.push(offset+c.length);}norm+=part;offset+=c.length;}
+            const matches=[];for(const term of terms){let i=0;while(term&&(i=norm.indexOf(term,i))>=0){matches.push([starts[i],ends[i+term.length-1]]);i+=term.length;}}
+            matches.sort((a,b)=>a[0]-b[0]);const merged=[];for(const m of matches){const last=merged.at(-1);if(last&&m[0]<=last[1])last[1]=Math.max(last[1],m[1]);else merged.push(m);}
+            let pos=0;for(const [a,b] of merged){element.append(document.createTextNode(raw.slice(pos,a)),make('mark',raw.slice(a,b)));pos=b;}element.append(document.createTextNode(raw.slice(pos)));
+        };
+        [...new Set(all.map(p=>p.creator).filter(Boolean))].sort().forEach(x=>option($('creator'),x,x));
         [...new Set(all.flatMap(p=>p.tags||[]))].sort().forEach(x=>option($('tag'),x,x));
-        const fromTag=new URLSearchParams(location.search).get('tag');
-        if(fromTag){const v=[...$('tag').options].find(o=>o.value.toLowerCase()===fromTag.toLowerCase());if(v)$('tag').value=v.value;}
-        $('theme').onclick=()=>{const v=document.body.classList.toggle('light');put('light',v);};
-        if(read('light',false))document.body.classList.add('light');
-        $('layout').value=read('layout','grid');
-        const filterKeys=['search','creator','tag','mode','sort','layout','dateFrom','dateTo','typeFilter','statusFilter'];
-        const savedFilters=read('filters',{});for(const k of filterKeys){const el=$(k);if(el&&typeof savedFilters[k]==='string'&&!(k==='tag'&&fromTag)){el.value=savedFilters[k];if(el.tagName==='SELECT'&&!el.value&&!Array.from(el.options).some(o=>o.value===''))el.selectedIndex=0;}}
-        const searchIndex=new Map(all.map(p=>[id(p),[p.title,p.creator,(p.tags||[]).join(' '),(p.contentHtml||'').replace(/<[^>]+>/g,' '),(p.attachments||[]).map(a=>a.name).join(' '),p.commentsText||''].join(' ').toLowerCase()]));
         const stamp=p=>{const t=Date.parse(p.publishedAt||p.dateIso||'');return Number.isFinite(t)?t:null;};
         function compareDate(a,b,ascending){const x=stamp(a),y=stamp(b);if(x===null||y===null){if(x!==y)return x===null?1:-1;}const aid=String(a.id),bid=String(b.id);return (ascending?1:-1)*((x??0)-(y??0)||aid.length-bid.length||aid.localeCompare(bid));}
+        const dateKey=p=>String(p.dateIso||p.publishedAt||'').slice(0,10);
+        [...new Set(all.map(p=>dateKey(p).slice(0,4)).filter(x=>/^\d{4}$/.test(x)))].sort().reverse().forEach(x=>option($('year'),x,x));
+        for(let m=1;m<=12;m++)option($('month'),String(m).padStart(2,'0'),new Intl.DateTimeFormat('cs-CZ',{month:'long'}).format(new Date(2025,m-1,1)));
+        const fromTag=new URLSearchParams(location.search).get('tag');
+        const filterKeys=['search','creator','tag','mode','sort','layout','dateFrom','dateTo','year','month','typeFilter','statusFilter','ratingFilter'];
+        const savedFilters=read('filters',{});for(const k of filterKeys){const el=$(k);if(el&&typeof savedFilters[k]==='string'&&(k!=='sort'||read('rememberSort',false)))el.value=savedFilters[k];if(el.tagName==='SELECT'&&el.selectedIndex<0)el.selectedIndex=0;}
+        $('rememberSort').checked=!!read('rememberSort',false);if(!$('rememberSort').checked)$('sort').value='newest';$('rememberSort').onchange=()=>put('rememberSort',$('rememberSort').checked); // default newest; optional explicit persistence
+        if(fromTag){const v=[...$('tag').options].find(o=>normalize(o.value)===normalize(fromTag));if(v){$('tag').value=v.value;page=0;}}
+        if(!$('rememberSort').checked&&savedFilters.sort&&savedFilters.sort!=='newest')page=0;
+        for(const n of [...new Set([10,25,50,100,200,500,pageSize].filter(n=>n>0))].sort((a,b)=>a-b))option($('pageSize'),String(n),String(n));
+        option($('pageSize'),'0','Všechny');$('pageSize').value=String(pageSize);
+        const toolbar=$('filtersPanel');toolbar.hidden=!read('filtersOpen',false);$('filtersToggle').setAttribute('aria-expanded',String(!toolbar.hidden));
+        $('filtersToggle').onclick=()=>{toolbar.hidden=!toolbar.hidden;put('filtersOpen',!toolbar.hidden);$('filtersToggle').setAttribute('aria-expanded',String(!toolbar.hidden));};
+        $('theme').onclick=()=>{const v=document.body.classList.toggle('light');put('light',v);};
+        if(read('light',false))document.body.classList.add('light');
+        const density=$('density'),compact=$('compact'),hideMeta=$('hideMeta');
+        density.value=String(Math.max(140,Math.min(360,Number(read('density',220))||220)));compact.checked=!!read('compact',false);hideMeta.checked=!!read('hideMeta',false);
+        function displayOptions(){document.documentElement.style.setProperty('--tile',density.value+'px');document.body.classList.toggle('compact',compact.checked);document.body.classList.toggle('hide-meta',hideMeta.checked);put('density',Number(density.value));put('compact',compact.checked);put('hideMeta',hideMeta.checked);}
+        for(const el of [density,compact,hideMeta])el.addEventListener('input',displayOptions);displayOptions();
+        const searchIndex=new Map(all.map(p=>[p,normalize([p.title,p.creator,p.id,dateKey(p),(p.tags||[]).join(' '),cleanText(p.contentHtml),files(p).map(a=>[a.name,a.fileName,a.relativePath].join(' ')).join(' '),p.commentsText||''].join(' '))]));
+        const statusNames={complete:'Dokončeno',partial:'Nedokončeno',locked:'Uzamčeno',unavailable:'Nedostupné',retryable:'Chyba',auth:'Přihlášení nutné',in_progress:'Rozpracováno',rate_limited:'Omezení serveru'};
+        const sizeLabel=n=>Number.isFinite(n)&&n>=0?(n<1024?n+' B':n<1048576?(n/1024).toFixed(1)+' kB':(n/1048576).toFixed(1)+' MB'):'';
+        let lookup=new Map(),chunkObserver=null,renderEpoch=0,restoreAnchor=read('scrollAnchor',null);
+        function mediaThumb(p,f,n,cls='thumb'){
+            const b=button('',()=>open(n),'thumb-button'),img=make('img',null,cls);img.alt=f.fileName||f.name||p.title;img.loading='lazy';img.decoding='async';mediaSource(img,f,true);b.setAttribute('aria-label','Zvětšit '+img.alt);b.append(img);return b;
+        }
+        function fileLine(f){
+            const line=make('div',null,'file'),name=f.fileName||f.name||'Soubor',href=data.online?cloudLink(f):available(f)?f.relativePath:'';
+            line.append(make('span',f.type==='image'?'▧':f.type==='video'?'▶':f.type==='audio'?'♪':'▤','file-icon'));
+            if(href){line.append(link(href,name));if(data.online)line.append(button('Kopírovat URL',()=>{try{navigator.clipboard.writeText(href).catch(()=>prompt('Zkopíruj adresu:',href));}catch{prompt('Zkopíruj adresu:',href);}}));}else line.append(make('span',name+' – '+(f.integrity==='missing'?'chybí':f.integrity==='mismatch'?'poškozený':'neověřeno')));
+            const size=sizeLabel(f.size);if(size)line.append(make('span',size,'muted'));return line;
+        }
+        function makeCard(p){
+            const {fs,media,first}=lookup.get(p),article=make('article',null,'post');article.dataset.postId=id(p);
+            const images=media.filter(f=>f.type==='image'),thumbs=make('div',null,'card-thumbs');
+            if(images.length){thumbs.append(mediaThumb(p,images[0],first+media.indexOf(images[0])));if(images.length>1){const side=make('div',null,'side-thumbs');for(const f of images.slice(1,3))side.append(mediaThumb(p,f,first+media.indexOf(f)));thumbs.append(side);}article.append(thumbs);}
+            else if(media.length){const tile=button('▶ Přehrát média',()=>open(first),'placeholder');article.append(tile);}
+            else article.append(make('div',fs.some(f=>!available(f))?'Soubory chybí / poškozené':'Bez obrázku','placeholder'));
+            const body=make('div',null,'body'),heading=make('h2'),title=button('',()=>showDetail(p),'post-title');titleHighlight(title,p.title);heading.append(title);body.append(heading);
+            body.append(make('div',p.creator+' · '+(p.date||dateKey(p)||'Neznámé datum'),'muted meta'),make('div',statusNames[p.archiveStatus]||'Neověřeno','status meta '+(p.archiveStatus==='complete'?'good':'warn')));
+            body.append(make('div',fs.filter(f=>f.type==='image').length+' obr. · '+(p.attachments||[]).length+' příloh','muted'));
+            const tags=make('div',null,'tags meta');for(const tag of (p.tags||[]))tags.append(button('#'+tag,()=>{$('tag').value=tag;page=0;render();},'tag'));if(tags.childElementCount)body.append(tags);
+            const actions=make('div',null,'actions');actions.append(button('Detail',()=>showDetail(p)));if(media.length)actions.append(button('Média ('+media.length+')',()=>open(first)));
+            const fav=button(favorite(p)?'★':'☆',()=>pref(p,'favorite',!favorite(p)),'favorite');fav.title=favorite(p)?'Odebrat z oblíbených':'Přidat do oblíbených';fav.setAttribute('aria-label',fav.title);actions.append(fav);
+            const more=make('details',null,'more meta');more.append(make('summary','Další'));const opts=make('div',null,'actions');
+            opts.append(button(hidden(p)?'Zobrazit':'Skrýt',()=>pref(p,'hidden',!hidden(p))));
+            const rate=make('select');rate.setAttribute('aria-label','Hodnocení');option(rate,'0','Bez hodnocení');for(let n=1;n<=5;n++)option(rate,String(n),'★'.repeat(n));rate.value=String(rating(p));rate.onchange=()=>pref(p,'rating',Number(rate.value));opts.append(rate,button('Vlastní tagy',()=>{const v=prompt('Vlastní tagy',preferences[id(p)]?.tags||'');if(v!==null)pref(p,'tags',v);}));
+            if(p.htmlPostPath&&available({integrity:p.htmlStatus})&&!data.online)opts.append(link(p.htmlPostPath,'Samostatné HTML'));if(cloudLink({driveId:p.htmlDriveId}))opts.append(link(cloudLink({driveId:p.htmlDriveId}),'HTML na Disku'));
+            more.append(opts);actions.append(more);body.append(actions);const localTags=preferences[id(p)]?.tags;if(localTags)body.append(make('div',localTags,'muted meta'));article.append(body);return article;
+        }
+        function filterCount(){return ['search','creator','tag','mode','dateFrom','dateTo','year','month','typeFilter','statusFilter','ratingFilter'].filter(k=>!!$(k).value).length;}
         function render(){
-            const q=$('search').value.toLowerCase().trim(),creator=$('creator').value,tag=$('tag').value,mode=$('mode').value,sort=$('sort').value,dateFrom=$('dateFrom').value,dateTo=$('dateTo').value,type=$('typeFilter').value,status=$('statusFilter').value;
+            const epoch=++renderEpoch,q=words($('search').value),creator=$('creator').value,tag=$('tag').value,mode=$('mode').value,sort=$('sort').value,dateFrom=$('dateFrom').value,dateTo=$('dateTo').value,type=$('typeFilter').value,status=$('statusFilter').value,year=$('year').value,month=$('month').value,rate=$('ratingFilter').value;
             put('filters',Object.fromEntries(filterKeys.map(k=>[k,$(k).value])));
             filtered=all.filter(p=>{
-                const text=(searchIndex.get(id(p))||'')+' '+String(preferences[id(p)]?.tags||'').toLowerCase();
-                const date=(p.dateIso||p.publishedAt||'').slice(0,10),matchesType=!type||files(p).some(f=>f.type===type);
-                return (!q||text.includes(q))&&(!creator||creator===p.creator)&&(!tag||(p.tags||[]).includes(tag))
-                    &&(mode==='hidden'?hidden(p):!hidden(p))&&(mode!=='favorites'||favorite(p))&&(!dateFrom||date&&date>=dateFrom)&&(!dateTo||date&&date<=dateTo)&&matchesType&&(!status||(status==='complete'?p.archiveStatus==='complete':p.archiveStatus!=='complete'));
+                const text=(searchIndex.get(p)||'')+' '+normalize(preferences[id(p)]?.tags||''),date=dateKey(p),fs=files(p);
+                return q.every(w=>text.includes(w))&&(!creator||creator===p.creator)&&(!tag||(p.tags||[]).includes(tag))
+                    &&(mode==='hidden'?hidden(p):!hidden(p))&&(mode!=='favorites'||favorite(p))&&(!dateFrom||date&&date>=dateFrom)&&(!dateTo||date&&date<=dateTo)&&(!year||date.slice(0,4)===year)&&(!month||date.slice(5,7)===month)&&(!type||fs.some(f=>type==='web'?/\.html?(?:$|[?#])/i.test(f.relativePath):f.type===type))&&(!rate||rating(p)>=Number(rate))
+                    &&(!status||(status==='complete'?p.archiveStatus==='complete':status==='incomplete'?p.archiveStatus!=='complete':status==='missing'?fs.some(f=>f.integrity==='missing')||p.htmlStatus==='missing':status==='mismatch'?fs.some(f=>f.integrity==='mismatch')||p.htmlStatus==='mismatch':p.archiveStatus===status));
             });
-            filtered.sort((a,b)=>sort==='oldest'?compareDate(a,b,true):sort==='title'?String(a.title).localeCompare(String(b.title)):sort==='rating'?rating(b)-rating(a)||compareDate(a,b,false):compareDate(a,b,false));
-            const grid=$('grid');observer?.disconnect();grid.textContent='';grid.className=$('layout').value;
-            put('layout',$('layout').value);slides=[];
+            filtered.sort((a,b)=>sort==='oldest'?compareDate(a,b,true):sort==='title'?String(a.title).localeCompare(String(b.title),'cs'):sort==='rating'?rating(b)-rating(a)||compareDate(a,b,false):compareDate(a,b,false));
+            const grid=$('grid');observer?.disconnect();chunkObserver?.disconnect();grid.textContent='';grid.className=$('layout').value;slides=[];lookup=new Map();
             let images=0,attachments=0,videos=0;
-            const lookup=new Map();
-            for(const p of filtered){
-                const fs=files(p),media=fs.filter(f=>f.type!=='file'&&!['missing','mismatch'].includes(f.integrity));
-                const first=slides.length;media.forEach(f=>slides.push({p,f}));lookup.set(id(p),{fs,media,first});
-                images+=fs.filter(f=>f.type==='image').length;videos+=fs.filter(f=>f.type==='video'||f.type==='audio').length;attachments+=(p.attachments||[]).length;
-            }
-            const pages=Math.max(1,Math.ceil(filtered.length/pageSize));page=Math.min(pages-1,Math.max(0,page));put('page',page);
-            $('pageInfo').textContent='Strana '+(page+1)+' / '+pages;$('pagePrev').disabled=page===0;$('pageNext').disabled=page>=pages-1;
-            const fragment=document.createDocumentFragment();
-            for(const p of filtered.slice(page*pageSize,(page+1)*pageSize)){
-                const {fs,media,first}=lookup.get(id(p));
-                const article=make('article',null,'post');
-                const thumb=media.find(f=>f.type==='image');
-                if(thumb){const img=make('img',null,'thumb');img.alt=p.title;mediaSource(img,thumb,true);img.loading='lazy';img.onclick=()=>open(first+media.indexOf(thumb));article.append(img);}
-                else if(media.length){const tile=button('▶ Přehrát média',()=>open(first));tile.className='placeholder';article.append(tile);}
-                else{const ph=make('div','Příspěvek bez náhledu','placeholder');article.append(ph);}
-                const body=make('div',null,'body');
-                body.append(make('h2',p.title),make('div',p.creator+' · '+(p.date||'Neznámé datum'),'muted'),make('div',({complete:'Dokončeno',partial:'Nedokončeno',locked:'Uzamčeno',unavailable:'Nedostupné',retryable:'Chyba',auth:'Přihlášení nutné',in_progress:'Rozpracováno',rate_limited:'Omezení serveru'})[p.archiveStatus]||'Neověřeno','status '+(p.archiveStatus==='complete'?'good':'warn')));
-                body.append(make('p',(p.tags||[]).map(t=>'#'+t).join(' '),'tags'));
-                const actions=make('div',null,'actions');
-                if(data.online)actions.append(button('Celý příspěvek',()=>{detail.hidden=!detail.hidden;if(!detail.hidden)detail.scrollIntoView({block:'nearest'});}));else if(p.htmlPostPath&&!['missing','mismatch'].includes(p.htmlStatus))actions.append(link(p.htmlPostPath,'Celý příspěvek'));if(cloudLink({driveId:p.htmlDriveId}))actions.append(link(cloudLink({driveId:p.htmlDriveId}),'Příspěvek na Disku'));if(thumb&&cloudLink(thumb))actions.append(link(cloudLink(thumb),'Obrázek na Disku'));
-                if(media.length)actions.append(button('Média ('+media.length+')',()=>open(first)));
-                actions.append(button(favorite(p)?'★ Oblíbené':'☆ Oblíbit',()=>pref(p,'favorite',!favorite(p))),button(hidden(p)?'Zobrazit':'Skrýt',()=>pref(p,'hidden',!hidden(p))));
-                const rate=make('select');rate.setAttribute('aria-label','Hodnocení');option(rate,'0','Bez hodnocení');for(let n=1;n<=5;n++)option(rate,String(n),'★'.repeat(n));rate.value=String(rating(p));rate.onchange=()=>pref(p,'rating',Number(rate.value));actions.append(rate);
-                actions.append(button('Vlastní tagy',()=>{const v=prompt('Vlastní tagy',preferences[id(p)]?.tags||'');if(v!==null)pref(p,'tags',v);}));
-                body.append(actions);
-                const detail=make('section',null,'post-detail');detail.hidden=true;
-                if(data.online){
-                    const template=document.createElement('template');template.innerHTML=String(p.contentHtml||'');const parsed=template.content;
-                    for(const e of parsed.querySelectorAll('script,style,iframe,object,embed,img,video,audio'))e.remove();
-                    for(const e of parsed.querySelectorAll('p,div,li,br,h1,h2,h3,blockquote'))e.append(document.createTextNode('\n'));
-                    detail.append(make('p',parsed.textContent.trim()||'Bez uloženého textu.'));
-                    if(p.commentsText){detail.append(make('h3','Komentáře ('+(p.commentsCount||0)+')'),make('p',p.commentsText));}
-                    for(const f of fs){const line=make('div',null,'file');const href=cloudLink(f);if(href)line.append(link(href,f.fileName||f.name||'Soubor'));else line.append(make('span',(f.fileName||f.name||'Soubor')+' – '+(f.integrity==='missing'?'chybí':'neověřeno')));detail.append(line);}
-                    body.append(detail);
-                }
-                const localTags=preferences[id(p)]?.tags;if(localTags)body.append(make('div',localTags,'muted'));
-                if(p.attachments?.length){const list=make('details');list.append(make('summary','Přílohy ('+p.attachments.length+')'));for(const a of p.attachments){const line=make('div',null,'file');if(!data.online){if(['missing','mismatch'].includes(a.integrity))line.append(make('span',(a.name||a.fileName||'Soubor')+' – '+(a.integrity==='missing'?'chybí':'poškozený')));else line.append(link(a.relativePath,a.name||a.fileName||'Soubor'));}else line.append(make('span',(a.name||a.fileName||'Soubor')+(cloudLink(a)?'':' – chybí / neověřeno')));if(cloudLink(a))line.append(document.createTextNode(' · '),link(cloudLink(a),'Google Disk'));list.append(line);}body.append(list);}
-                article.append(body);fragment.append(article);
-            }
-            grid.append(fragment);$('stats').textContent=filtered.length+' / '+all.length+' příspěvků · '+images+' obrázků · '+attachments+' příloh · '+videos+' video/audio';
-            $('empty').hidden=!!filtered.length;
+            for(const p of filtered){const fs=files(p),media=fs.filter(f=>f.type!=='file'&&available(f)),first=slides.length;media.forEach(f=>slides.push({p,f}));lookup.set(p,{fs,media,first});images+=fs.filter(f=>f.type==='image').length;videos+=fs.filter(f=>f.type==='video'||f.type==='audio').length;attachments+=(p.attachments||[]).length;}
+            const effective=pageSize||Math.max(1,filtered.length),pages=Math.max(1,Math.ceil(filtered.length/effective));page=Math.min(pages-1,Math.max(0,page));put('page',page);
+            $('pageInfo').textContent='Strana '+(page+1)+' / '+pages;$('pagePrev').disabled=page===0;$('pageNext').disabled=page>=pages-1;$('pageJump').max=String(pages);$('pageJump').value=String(page+1);$('pageJump').disabled=pages<=1;$('pagination').hidden=pages===1;
+            const segment=filtered.slice(page*effective,(page+1)*effective);let rendered=0;
+            const sentinel=$('moreCards');sentinel.hidden=true;
+            const appendChunk=()=>{
+                if(epoch!==renderEpoch)return;
+                const end=Math.min(segment.length,rendered+100),fragment=document.createDocumentFragment();
+                for(;rendered<end;rendered++)fragment.append(makeCard(segment[rendered]));grid.append(fragment);
+                sentinel.hidden=rendered>=segment.length;sentinel.textContent='Zobrazit další ('+rendered+' / '+segment.length+')';
+                if(sentinel.hidden)chunkObserver?.disconnect();
+            };
+            sentinel.onclick=appendChunk;appendChunk();
+            if(restoreAnchor){const anchor=restoreAnchor;restoreAnchor=null;const at=segment.findIndex(p=>id(p)===anchor.id);if(at>=0){while(rendered<=at&&!sentinel.hidden)appendChunk();queueMicrotask(()=>{const card=[...grid.children].find(el=>el.dataset.postId===anchor.id);if(card)window.scrollTo(0,Math.max(0,window.scrollY+card.getBoundingClientRect().top-(Number(anchor.top)||0)));});}}
+            if(!sentinel.hidden&&typeof IntersectionObserver==='function'){chunkObserver=new IntersectionObserver(es=>{if(es.some(e=>e.isIntersecting))appendChunk();},{rootMargin:'500px'});chunkObserver.observe(sentinel);}
+            $('stats').textContent=filtered.length+' / '+all.length+' příspěvků · '+images+' obrázků · '+attachments+' příloh · '+videos+' video/audio';
+            $('filtersToggle').textContent='Filtry'+(filterCount()?' ('+filterCount()+')':'')+' ▾';$('empty').hidden=!!filtered.length;
         }
+        function showDetail(p,remember=true){
+            if(!lookup.has(p))return;
+            if(remember&&!detailPost)detailTrigger=document.activeElement;
+            detailPost=p;const box=$('detailBody');box.textContent='';
+            const heading=make('h2');titleHighlight(heading,p.title);box.append(heading,make('p',p.creator+' · '+(p.date||dateKey(p)||'Neznámé datum'),'muted'));
+            const {fs,media,first}=lookup.get(p),detailActions=make('div',null,'actions');
+            if(p.htmlPostPath&&p.htmlStatus!=='missing'&&p.htmlStatus!=='mismatch'&&!data.online)detailActions.append(link(p.htmlPostPath,'Samostatný HTML příspěvek'));
+            if(cloudLink({driveId:p.htmlDriveId}))detailActions.append(link(cloudLink({driveId:p.htmlDriveId}),'HTML na Google Disku'));
+            if(media.length)detailActions.append(button('Prezentace příspěvku',()=>{open(first);startSlideshow(true);}));
+            box.append(detailActions);
+            function section(label,open=true){const d=make('details',null,'detail-section');d.open=open;d.append(make('summary',label));box.append(d);return d;}
+            const content=cleanText(p.contentHtml);if(content)section('Text příspěvku').append(make('div',content,'post-detail'));
+            const images=media.filter(f=>f.type==='image');
+            if(images.length){const area=make('div',null,'detail-images');for(const f of images)area.append(mediaThumb(p,f,first+media.indexOf(f),'detail-thumb'));section('Obrázky ('+images.length+')').append(area);}
+            const attachments=fs.filter(f=>f.type!=='image'||!available(f));if(attachments.length){const area=section('Přílohy a další média ('+attachments.length+')');for(const f of attachments)area.append(fileLine(f));}
+            if(p.commentsText){const area=section('Komentáře ('+(p.commentsCount||0)+')',false),input=make('input'),out=make('div',p.commentsText,'post-detail');input.type='search';input.placeholder='Hledat v komentářích…';input.setAttribute('aria-label','Hledat v komentářích');input.oninput=()=>{const terms=words(input.value);out.textContent=String(p.commentsText).split('\n').filter(line=>terms.every(t=>normalize(line).includes(t))).join('\n')||'Nic nenalezeno.';};area.append(input,out);}
+            const n=filtered.indexOf(p);$('detailPrev').disabled=n<=0;$('detailNext').disabled=n>=filtered.length-1;$('detailView').hidden=false;document.body.style.overflow='hidden';$('detailScroll').scrollTop=0;put('lastDetail',id(p));
+        }
+        function closeDetail(){detailPost=null;$('detailView').hidden=true;$('detailBody').textContent='';if($('modal').hidden)document.body.style.overflow='';detailTrigger?.focus?.({preventScroll:true});detailTrigger=null;}
+        $('detailClose').onclick=closeDetail;$('detailPrev').onclick=()=>{const n=filtered.indexOf(detailPost);if(n>0)showDetail(filtered[n-1],false);};$('detailNext').onclick=()=>{const n=filtered.indexOf(detailPost);if(n>=0&&n<filtered.length-1)showDetail(filtered[n+1],false);};
+        $('detailView').onclick=e=>{if(e.target===$('detailView'))closeDetail();};
+        let slideScope=null;
         function open(n){
             if(!slides.length)return;
+            if($('modal').hidden){openTrigger=document.activeElement;slideScope=null;}
             position=(n+slides.length)%slides.length;zoom=1;pan={x:0,y:0};$('modal').hidden=false;document.body.style.overflow='hidden';show();
         }
         function show(){
             const item=slides[position];if(!item)return;
-            const stage=$('stage');stage.textContent='';
-            const node=make(data.online&&item.f.type!=='image'?'p':item.f.type==='image'?'img':item.f.type);if(node.tagName==='P')node.textContent='Video/audio otevři odkazem Originál na Disku.';else mediaSource(node,item.f);
-            if(item.f.type!=='image'){node.controls=true;node.preload='metadata';}
+            const stage=$('stage');stage.textContent='';$('dimensions').textContent=sizeLabel(item.f.size);
+            const node=make(data.online&&item.f.type!=='image'?'p':item.f.type==='image'?'img':item.f.type);
+            if(node.tagName==='P')node.textContent='Video/audio otevři odkazem Originál na Disku.';else{
+                if(node.tagName==='IMG'){node.alt=item.f.fileName||item.p.title;node.addEventListener('load',()=>{if(node.isConnected)$('dimensions').textContent=node.naturalWidth+' × '+node.naturalHeight+' px'+(data.online?' (načtený obraz)':'')+(sizeLabel(item.f.size)?' · '+sizeLabel(item.f.size):'');});}
+                if(item.f.type!=='image'){node.controls=true;node.preload='metadata';}mediaSource(node,item.f);
+            }
             node.id='active-media';stage.append(node);$('slideTitle').textContent=item.p.title+' · '+(position+1)+' / '+slides.length;
-            const href=cloudLink(item.f)||(!data.online?(item.p.htmlPostPath||item.f.relativePath):'');if(href)$('origin').href=href;else $('origin').removeAttribute('href');$('origin').textContent=cloudLink(item.f)?'Originál na Disku':data.online?'Soubor není dostupný':'Příspěvek';put('last',{id:id(item.p),path:item.f.relativePath});
-            transform();
+            const href=cloudLink(item.f)||(!data.online?item.f.relativePath:'');if(href)$('origin').href=href;else $('origin').removeAttribute('href');$('origin').textContent=href?'Originální soubor':'Soubor není dostupný';
+            put('last',{id:id(item.p),path:item.f.relativePath});transform();
+            const strip=$('slideThumbs');strip.textContent='';const group=lookup.get(item.p);
+            if(group){for(let i=0;i<group.media.length;i++){const f=group.media[i],n=group.first+i,b=f.type==='image'?mediaThumb(item.p,f,n,'strip-thumb'):button(f.type==='video'?'▶':'♪',()=>open(n),'strip-control');if(n===position)b.classList.add('selected');strip.append(b);}queueMicrotask(()=>strip.querySelector('.selected')?.scrollIntoView?.({block:'nearest',inline:'nearest'}));}
         }
         function transform(){const n=$('active-media');if(n?.tagName==='IMG')n.style.transform='translate('+pan.x+'px,'+pan.y+'px) scale('+zoom+')';}
-        function step(by){open(position+by);}
-        function stepPost(by){if(!slides.length)return;const start=id(slides[position].p);for(let n=1;n<slides.length;n++){const i=(position+by*n+slides.length*2)%slides.length;if(id(slides[i].p)!==start){open(i);return;}}}
-        function close(){clearInterval(timer);timer=null;$('play').textContent='Prezentace';$('stage').textContent='';$('modal').hidden=true;document.body.style.overflow='';}
+        function step(by){if(slideScope){const group=lookup.get(slideScope);if(group?.media.length){const n=((position-group.first+by)%group.media.length+group.media.length)%group.media.length;open(group.first+n);return;}}open(position+by);}
+        function stepPost(by){if(!slides.length)return;slideScope=null;const start=slides[position].p;for(let n=1;n<slides.length;n++){const i=(position+by*n+slides.length*2)%slides.length;if(slides[i].p!==start){open(lookup.get(slides[i].p).first);return;}}}
+        function stopSlideshow(){clearInterval(timer);timer=null;slideScope=null;$('play').textContent='Prezentace';}
+        function startSlideshow(onlyPost=false){stopSlideshow();slideScope=onlyPost?slides[position]?.p:null;timer=setInterval(()=>step(1),Math.max(1,Number($('interval').value)||5)*1000);$('play').textContent='Zastavit';}
+        function close(){stopSlideshow();if(document.fullscreenElement===$('modal'))document.exitFullscreen?.();$('stage').textContent='';$('slideThumbs').textContent='';$('modal').hidden=true;if(!detailPost)document.body.style.overflow='';openTrigger?.focus?.({preventScroll:true});openTrigger=null;}
         $('prev').onclick=()=>step(-1);$('next').onclick=()=>step(1);$('prevPost').onclick=()=>stepPost(-1);$('nextPost').onclick=()=>stepPost(1);$('close').onclick=close;
-        $('pagePrev').onclick=()=>{page--;render();window.scrollTo(0,0);};$('pageNext').onclick=()=>{page++;render();window.scrollTo(0,0);};
+        function gotoPage(n){page=Math.max(0,n);render();window.scrollTo(0,0);}
+        $('pagePrev').onclick=()=>gotoPage(page-1);$('pageNext').onclick=()=>gotoPage(page+1);$('pageJump').onchange=()=>gotoPage((Number($('pageJump').value)||1)-1);
+        $('pageSize').onchange=()=>{pageSize=Number($('pageSize').value);put('pageSize',pageSize);gotoPage(0);};
         $('plus').onclick=()=>{zoom=Math.min(8,zoom*1.25);transform();};$('minus').onclick=()=>{zoom=Math.max(.2,zoom/1.25);transform();};
-        $('fit').onclick=()=>{zoom=1;pan={x:0,y:0};const n=$('active-media');if(n)n.classList.remove('native');transform();};
+        $('fit').onclick=()=>{zoom=1;pan={x:0,y:0};$('active-media')?.classList.remove('native');transform();};
         $('native').onclick=()=>{const n=$('active-media');if(n?.tagName==='IMG'){n.classList.toggle('native');zoom=1;pan={x:0,y:0};transform();}};
         $('full').onclick=()=>{if(document.fullscreenElement)document.exitFullscreen?.();else $('modal').requestFullscreen?.();};
-        $('play').onclick=()=>{if(timer){clearInterval(timer);timer=null;$('play').textContent='Prezentace';}else{timer=setInterval(()=>step(1),Math.max(1,Number($('interval').value)||5)*1000);$('play').textContent='Zastavit prezentaci';}};
-        $('resume').onclick=()=>{const last=read('last',null);const n=slides.findIndex(x=>last&&(id(x.p)===last.id||legacyId(x.p)===last.id)&&x.f.relativePath===last.path);if(n>=0)open(n);};
+        $('play').onclick=()=>timer?stopSlideshow():startSlideshow(false);$('playPost').onclick=()=>startSlideshow(true);
+        $('resume').onclick=()=>{const last=read('last',null);let n=slides.findIndex(x=>last&&(id(x.p)===last.id||legacyId(x.p)===last.id)&&x.f.relativePath===last.path);if(n>=0)open(n);else if(last){const p=all.find(p=>id(p)===last.id||legacyId(p)===last.id);if(p){$('resetFilters').click();n=slides.findIndex(x=>x.p===p&&x.f.relativePath===last.path);if(n>=0)open(n);}}};
         $('stage').addEventListener('wheel',e=>{if($('active-media')?.tagName==='IMG'){e.preventDefault();zoom=Math.max(.2,Math.min(8,zoom*(e.deltaY<0?1.12:.9)));transform();}},{passive:false});
-        let drag=null;
-        $('stage').addEventListener('pointerdown',e=>{if($('active-media')?.tagName==='IMG'){e.preventDefault();drag={x:e.clientX-pan.x,y:e.clientY-pan.y};$('stage').setPointerCapture(e.pointerId);}});
-        $('stage').addEventListener('pointermove',e=>{if(drag){pan={x:e.clientX-drag.x,y:e.clientY-drag.y};transform();}});
-        $('stage').addEventListener('pointerup',()=>drag=null);$('stage').addEventListener('pointercancel',()=>drag=null);
-        document.addEventListener('keydown',e=>{if($('modal').hidden)return;if(e.key==='Escape')close();if(e.key==='ArrowLeft')step(-1);if(e.key==='ArrowRight')step(1);});
-        let searchTimer;
-        for(const k of filterKeys)$(k).addEventListener(k==='search'?'input':'change',()=>{page=0;clearTimeout(searchTimer);if(k==='search')searchTimer=setTimeout(render,180);else render();});
+        let drag=null,ignoreBackdropUntil=0;
+        $('stage').addEventListener('pointerdown',e=>{if(e.target!==$('active-media')||e.target.tagName!=='IMG')return;drag={x:e.clientX,y:e.clientY,px:pan.x,py:pan.y,touch:e.pointerType==='touch',moved:false};e.target.setPointerCapture?.(e.pointerId);});
+        $('stage').addEventListener('pointermove',e=>{if(!drag)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;if(Math.abs(dx)+Math.abs(dy)>5)drag.moved=true;if(!drag.touch||zoom!==1){pan={x:drag.px+dx,y:drag.py+dy};transform();}});
+        $('stage').addEventListener('pointerup',e=>{if(drag?.moved){ignoreBackdropUntil=Date.now()+350;if(drag.touch&&zoom===1&&Math.abs(e.clientX-drag.x)>60)step(e.clientX-drag.x>0?-1:1);}drag=null;});
+        $('stage').addEventListener('pointercancel',()=>drag=null);
+        $('stage').addEventListener('dblclick',e=>{if(e.target===$('active-media')&&e.target.tagName==='IMG'){zoom=zoom===1?2:1;pan={x:0,y:0};transform();}});
+        $('modal').addEventListener('click',e=>{if(Date.now()>ignoreBackdropUntil&&(e.target===$('stage')||e.target===$('modal')))close();});
+        document.addEventListener('keydown',e=>{if(!$('modal').hidden){if(e.key==='Escape')close();if(e.key==='ArrowLeft')step(-1);if(e.key==='ArrowRight')step(1);return;}if(detailPost&&e.key==='Escape')closeDetail();if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();$('search').focus();}});
+        let searchTimer;for(const k of filterKeys)$(k).addEventListener(k==='search'?'input':'change',()=>{page=0;clearTimeout(searchTimer);if(k==='search')searchTimer=setTimeout(render,180);else render();});
+        $('clearSearch').onclick=()=>{$('search').value='';page=0;render();$('search').focus();};
+        $('resetFilters').onclick=()=>{for(const k of filterKeys)if(k!=='sort'&&k!=='layout')$(k).value='';page=0;render();};
+        $('toTop').onclick=()=>window.scrollTo({top:0,behavior:'smooth'});
         $('prefExport').onclick=()=>{
-            const payload=JSON.stringify({format:'patreon-gallery-preferences',version:1,preferences,filters:read('filters',{}),last:read('last',null)},null,2);
+            const payload=JSON.stringify({format:'patreon-gallery-preferences',version:1,preferences,filters:read('filters',{}),last:read('last',null),view:{pageSize,density:Number(density.value),compact:compact.checked,hideMeta:hideMeta.checked,rememberSort:$('rememberSort').checked,filtersOpen:!toolbar.hidden}},null,2);
             const url=URL.createObjectURL(new Blob([payload],{type:'application/json'})),a=make('a');a.href=url;a.download='Patreon-gallery-preferences.json';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
         };
         $('prefImport').onclick=()=>$('prefFile').click();
@@ -3411,19 +3583,30 @@
                 const allowed=new Map(all.flatMap(p=>[[id(p),p],[legacyId(p),p]]));let count=0;
                 for(const [k,v] of Object.entries(value.preferences)){if(!allowed.has(k)||!v||typeof v!=='object')continue;const post=allowed.get(k);if(!post)continue;preferences[id(post)]={favorite:v.favorite===true,hidden:v.hidden===true,rating:Math.min(5,Math.max(0,Math.floor(Number(v.rating)||0))),tags:String(v.tags||'').slice(0,1000)};count++;}
                 put('prefs',preferences);if(value.last&&typeof value.last.id==='string'&&typeof value.last.path==='string')put('last',value.last);
-                for(const k of filterKeys)if(typeof value.filters?.[k]==='string')$(k).value=value.filters[k];page=0;render();alert('Obnoveno nastavení '+count+' příspěvků.');
+                for(const k of filterKeys)if(typeof value.filters?.[k]==='string'){const el=$(k),v=value.filters[k];if(el.tagName!=='SELECT'||[...el.options].some(o=>o.value===v))el.value=v;}
+                const view=value.view;if(view&&typeof view==='object'){if([0,10,25,50,100,200,500].includes(view.pageSize)||Number.isInteger(view.pageSize)&&view.pageSize>=10&&view.pageSize<=500){if(![...$('pageSize').options].some(o=>o.value===String(view.pageSize)))option($('pageSize'),String(view.pageSize),String(view.pageSize));pageSize=view.pageSize;$('pageSize').value=String(pageSize);put('pageSize',pageSize);}if(Number.isFinite(view.density))density.value=String(Math.max(140,Math.min(360,view.density)));compact.checked=!!view.compact;hideMeta.checked=!!view.hideMeta;$('rememberSort').checked=!!view.rememberSort;put('rememberSort',$('rememberSort').checked);toolbar.hidden=!view.filtersOpen;put('filtersOpen',!toolbar.hidden);$('filtersToggle').setAttribute('aria-expanded',String(!toolbar.hidden));displayOptions();}
+                page=0;render();alert('Obnoveno nastavení '+count+' příspěvků.');
             }catch(err){alert('Import: '+err.message);}finally{e.target.value='';}
         };
         render();
+        // Keep the gallery scroll position on a normal reload/return from an original file.
+        try{window.scrollTo(0,Math.max(0,Number(read('scroll',0))||0));}catch{}
+        let scrollTimer;window.addEventListener('scroll',()=>{clearTimeout(scrollTimer);scrollTimer=setTimeout(()=>{if(detailPost||!$('modal').hidden)return;put('scroll',window.scrollY);const y=document.querySelector('header').getBoundingClientRect().bottom+12;const card=[...$('grid').children].find(el=>{const r=el.getBoundingClientRect();return r.bottom>y&&r.top<window.innerHeight;});if(card)put('scrollAnchor',{id:card.dataset.postId,top:card.getBoundingClientRect().top});},150);},{passive:true});
     }
 
     function buildGallery(name,posts,online=false,diagnostic='',live=false) {
         const payload=JSON.stringify({name,posts,online,diagnostic,live,pageSize:settings.galleryPageSize}).replace(/</g,'\\u003c');
         return `<!doctype html><html lang="cs"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' file: data:; media-src 'self' file:"><title>${escapeHtml(name)} | Patreon archiv</title>
 <style>
-*{box-sizing:border-box}body{--bg:#101217;--panel:#1b2029;--text:#edf1f7;--muted:#a4aebc;--border:#364050;--accent:#77b7ff;margin:0;background:var(--bg);color:var(--text);font:15px system-ui,sans-serif}body.light{--bg:#eef2f6;--panel:white;--text:#17212d;--muted:#576475;--border:#cbd5e1;--accent:#075ea9}header{position:sticky;top:0;z-index:2;background:var(--panel);padding:18px 4vw;border-bottom:1px solid var(--border)}h1{font-size:24px;margin:0 0 8px}h2{font-size:17px;margin:0 0 5px;line-height:1.35}.filters,.actions,.tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap}input,select,button,a{font:inherit}input,select,button{padding:9px 11px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px}button{cursor:pointer}button:hover{border-color:var(--accent)}a{color:var(--accent);text-decoration:none;overflow-wrap:anywhere}a:hover{text-decoration:underline}#search{flex:1;min-width:190px}.muted,#stats{color:var(--muted);font-size:13px}.grid,.mosaic,.list,.timeline{padding:20px 4vw;display:grid;gap:16px;grid-template-columns:repeat(auto-fill,minmax(255px,1fr))}.mosaic{display:block;columns:260px;column-gap:16px}.mosaic article{break-inside:avoid;margin-bottom:16px}.mosaic .thumb{height:auto;max-height:420px;object-fit:contain}.list,.timeline{grid-template-columns:1fr}.list article{display:flex}.list .thumb,.list .placeholder{width:160px;height:120px;flex-shrink:0}.timeline article{border-left:4px solid var(--accent)}.post{min-width:0;background:var(--panel);border:1px solid var(--border);border-radius:12px;overflow:hidden}.body{padding:15px;min-width:0;flex:1}.thumb{width:100%;height:220px;object-fit:contain;background:#090b10;cursor:zoom-in;display:block}.placeholder{height:120px;width:100%;display:grid;place-items:center;color:var(--muted)}.tags{color:var(--accent);font-size:12px;overflow-wrap:anywhere}.actions button,.actions select{padding:5px 8px;font-size:12px}.file{margin:8px 0}.post-detail{white-space:pre-wrap;overflow-wrap:anywhere;border-top:1px solid var(--border);margin-top:12px}.post details{margin-top:12px;font-size:13px}.post summary{cursor:pointer}#empty{text-align:center;padding:40px}#modal[hidden],#empty[hidden]{display:none}#modal{position:fixed;inset:0;background:#08090dee;z-index:9;display:flex;flex-direction:column;color:white}.tools{padding:10px;background:#1a202b}#stage{flex:1;min-height:0;overflow:hidden;display:flex;align-items:center;justify-content:center;touch-action:none}#stage img{max-width:95%;max-height:96%;object-fit:contain;cursor:grab}#stage img.native{max-width:none;max-height:none}#stage video{max-width:95%;max-height:96%}#stage audio{width:min(90%,650px)}#slideTitle{flex:1;min-width:130px}#interval{width:65px}.pagination{display:flex;gap:12px;justify-content:center;align-items:center;padding:15px}.status{font-size:12px;margin:4px 0}.status.good{color:#69bd88}.status.warn{color:#e5a84c}button:disabled{opacity:.5;cursor:default}@media(max-width:600px){header{position:relative}.grid{grid-template-columns:1fr}.list .thumb{width:90px}.tools button{padding:5px}}
-</style></head><body><header><h1>${escapeHtml(name)}</h1><p id="stats"></p><div class="filters"><input id="search" placeholder="Hledat název, tag, text, komentář, přílohu…"><select id="creator" aria-label="Autor"><option value="">Všichni autoři</option></select><select id="tag" aria-label="Tag"><option value="">Všechny tagy</option></select><select id="mode" aria-label="Filtr"><option value="">Vše</option><option value="favorites">Oblíbené</option><option value="hidden">Skryté</option></select><input id="dateFrom" type="date" aria-label="Od data"><input id="dateTo" type="date" aria-label="Do data"><select id="typeFilter" aria-label="Typ souboru"><option value="">Všechny typy</option><option value="image">Obrázky</option><option value="audio">Audio</option><option value="video">Video</option><option value="file">Přílohy</option></select><select id="statusFilter" aria-label="Stav archivace"><option value="">Všechny stavy</option><option value="complete">Dokončené</option><option value="incomplete">Nedokončené / nedostupné</option></select><select id="sort" aria-label="Řazení"><option value="newest">Nejnovější</option><option value="oldest">Nejstarší</option><option value="title">Název</option><option value="rating">Hodnocení</option></select><select id="layout" aria-label="Zobrazení"><option value="grid">Mřížka</option><option value="list">Seznam</option><option value="mosaic">Mozaika</option><option value="timeline">Časová osa</option></select><button id="theme">Světlý / tmavý</button><button id="resume">Pokračovat v prohlížení</button><button id="prefExport">Export hodnocení</button><button id="prefImport">Import hodnocení</button><input id="prefFile" type="file" accept=".json,application/json" hidden></div></header>
-<main id="grid" class="grid"></main><nav class="pagination"><button id="pagePrev">◀ Předchozí strana</button><span id="pageInfo"></span><button id="pageNext">Další strana ▶</button></nav><p id="empty" hidden>Žádné odpovídající příspěvky.</p><div id="modal" hidden><div class="tools"><strong id="slideTitle"></strong><button id="prevPost" title="Předchozí příspěvek">◀◀</button><button id="prev">◀</button><button id="next">▶</button><button id="nextPost" title="Další příspěvek">▶▶</button><button id="minus">−</button><button id="plus">+</button><button id="fit">Přizpůsobit</button><button id="native">100 %</button><button id="full">Celá obrazovka</button><label>Interval <input id="interval" type="number" min="1" value="5"></label><button id="play">Prezentace</button><a id="origin" target="_blank" rel="noopener">Příspěvek</a><button id="close">Zavřít ×</button></div><div id="stage"></div></div>
+*{box-sizing:border-box}[hidden]{display:none!important}:root{--tile:220px}body{--bg:#101217;--panel:#1b2029;--text:#edf1f7;--muted:#a4aebc;--border:#364050;--accent:#77b7ff;margin:0;background:var(--bg);color:var(--text);font:14px system-ui,sans-serif}body.light{--bg:#eef2f6;--panel:#fff;--text:#17212d;--muted:#576475;--border:#cbd5e1;--accent:#075ea9}header{position:sticky;top:0;z-index:2;background:var(--panel);padding:8px clamp(8px,2vw,28px);border-bottom:1px solid var(--border)}h1{font-size:17px;margin:0;font-weight:650;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}h2{font-size:15px;margin:0 0 5px;line-height:1.35}.topbar,.filters,.actions,.tools,.pager{display:flex;gap:6px;align-items:center;flex-wrap:wrap}.topbar{margin-bottom:5px}.topbar h1{flex:1 1 180px}.topbar #stats{margin:0}.searchbar{display:flex;align-items:center;gap:5px;flex:1 1 180px;min-width:120px}.searchbar input{flex:1;min-width:80px}input,select,button,a{font:inherit}input,select,button{padding:5px 8px;min-height:30px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px}button{cursor:pointer}button:hover,select:hover{border-color:var(--accent)}a{color:var(--accent);text-decoration:none;overflow-wrap:anywhere}a:hover{text-decoration:underline}button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.filters{padding:8px 0 2px;margin-top:6px;border-top:1px solid var(--border)}.filters label{display:flex;align-items:center;gap:4px;font-size:12px}.filters input[type=checkbox]{min-height:0}.filters input[type=range]{width:90px;padding:0;min-height:22px}.muted,#stats{color:var(--muted);font-size:12px}.grid,.mosaic,.list,.timeline{padding:12px clamp(8px,2vw,28px);display:grid;gap:10px;grid-template-columns:repeat(auto-fill,minmax(min(100%,var(--tile)),1fr))}.mosaic{display:block;columns:var(--tile);column-gap:10px}.mosaic article{break-inside:avoid;margin-bottom:10px}.mosaic .thumb{height:auto;max-height:420px;object-fit:contain}.list,.timeline{grid-template-columns:1fr}.list article{display:flex;align-items:stretch}.list .card-thumbs,.list article>.placeholder{width:min(230px,38%);flex-shrink:0}.list .thumb{height:112px}.timeline article{border-left:4px solid var(--accent)}.post{min-width:0;background:var(--panel);border:1px solid var(--border);border-radius:9px;overflow:hidden;content-visibility:auto;contain-intrinsic-size:auto 270px}.mosaic .post{content-visibility:visible}.body{padding:9px;min-width:0;flex:1}.post-title{border:0;min-height:0;background:transparent;padding:0;text-align:left;color:var(--text);line-height:1.3;overflow-wrap:anywhere;font-weight:650}.card-thumbs{display:flex;gap:2px;background:#090b10;min-width:0}.thumb-button{padding:0;border:0;min-height:0;background:#090b10;display:block;width:100%;border-radius:0;overflow:hidden;flex:1;min-width:0}.thumb{width:100%;height:clamp(115px,var(--tile),220px);object-fit:contain;display:block;cursor:zoom-in}.side-thumbs{display:flex;flex-direction:column;gap:2px;width:30%;flex-shrink:0}.side-thumbs .thumb-button{flex:1}.side-thumbs .thumb{height:calc(clamp(115px,var(--tile),220px)/2 - 1px)}.placeholder{height:115px;width:100%;display:grid;place-items:center;color:var(--muted);background:var(--bg)}.tags{display:flex;gap:3px;flex-wrap:wrap;margin:3px 0}.tag{border:0;background:transparent;padding:1px 3px;min-height:0;font-size:11px;color:var(--accent)}.actions{margin-top:5px}.actions button,.actions select,.actions summary{padding:4px 6px;font-size:12px;min-height:26px}.favorite{color:#e9ba62}.file{margin:6px 0;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}.file-icon{color:var(--muted)}.post-detail{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}.more summary{cursor:pointer}.more[open]{flex-basis:100%}.status{font-size:11px;margin:3px 0}.status.good{color:#69bd88}.status.warn{color:#e5a84c}.light .status.good{color:#17653a}.light .status.warn{color:#8e5300}.compact .body{padding:5px}.compact .side-thumbs{display:none}.compact .thumb{height:clamp(85px,calc(var(--tile)*.65),150px)}.compact .status,.compact .tags,.hide-meta .meta{display:none}.compact .post{contain-intrinsic-size:auto 190px}.compact .actions{gap:3px}.compact .actions button,.compact .actions summary{min-height:24px;padding:2px 4px}mark{background:#e8c665;color:#161616;border-radius:2px}button:disabled{opacity:.5;cursor:default}.media-error{outline:1px dashed #9f7272}#empty{text-align:center;padding:32px}.pager{justify-content:center;padding:9px}.pager input{width:70px}#moreCards{display:block;margin:10px auto}#toTop{position:fixed;bottom:12px;right:12px;z-index:1;box-shadow:0 3px 10px #0005}#detailView,#modal{position:fixed;inset:0;background:#08090dee;display:flex;flex-direction:column;color:var(--text)}#detailView{z-index:8;align-items:center;justify-content:center;padding:12px}#detailScroll{background:var(--panel);border:1px solid var(--border);border-radius:10px;max-width:1050px;width:100%;height:min(90vh,100%);overflow:auto}#detailScroll>.tools{position:sticky;top:0;background:var(--panel);padding:8px;z-index:1;border-bottom:1px solid var(--border)}#detailBody{padding:14px;overflow-wrap:anywhere}#detailBody h2{font-size:20px}.detail-section{margin:10px 0;border:1px solid var(--border);border-radius:8px;padding:9px}.detail-section summary{cursor:pointer;font-weight:600;margin-bottom:5px}.detail-images{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,125px),1fr));gap:7px}.detail-thumb{height:116px;width:100%;object-fit:contain;display:block}.detail-section input{width:100%;margin-bottom:6px}#modal{z-index:9;color:#edf1f7;background:#08090dee}#modal .tools{padding:6px;background:#1a202b}#modal button,#modal input{background:#101217;color:#edf1f7;border-color:#364050}#modal a{color:#77b7ff}#stage{flex:1;min-height:0;overflow:hidden;display:flex;align-items:center;justify-content:center;touch-action:none}#stage img{max-width:95%;max-height:96%;object-fit:contain;cursor:grab;user-select:none;-webkit-user-drag:none}#stage img.native{max-width:none;max-height:none}#stage video{max-width:95%;max-height:96%}#stage audio{width:min(90%,650px)}#slideTitle{flex:1;min-width:130px}#interval{width:58px}#dimensions{font-size:12px;color:#a4aebc}#slideThumbs{display:flex;gap:4px;overflow-x:auto;min-height:0;max-height:78px;background:#151922;padding:4px}#slideThumbs .thumb-button,#slideThumbs .strip-control{width:64px;flex:0 0 64px;border:2px solid transparent}#slideThumbs .selected{border-color:#77b7ff}.strip-thumb{width:60px;height:60px;object-fit:contain;display:block}
+@media(max-width:600px){header{padding:6px}.topbar h1{font-size:15px;flex:1 1 100%}.topbar #stats{font-size:10px}.filters{max-height:48vh;overflow:auto}.grid,.timeline,.list{gap:6px;padding:6px;grid-template-columns:repeat(auto-fill,minmax(min(100%,145px),1fr))}.list,.timeline{grid-template-columns:1fr}.thumb{height:135px}.side-thumbs .thumb{height:66px}.list .card-thumbs{width:36%}.body{padding:6px}.detail-images{grid-template-columns:repeat(auto-fill,minmax(100px,1fr))}#detailView{padding:3px}#detailScroll{height:98vh}#modal .tools{gap:3px}#modal button{padding:4px;min-height:27px}}
+</style></head><body><header>
+<div class="topbar"><h1>${escapeHtml(name)}</h1><p id="stats"></p><button id="theme" title="Světlý / tmavý režim" aria-label="Přepnout světlý a tmavý režim">◐</button></div>
+<div class="topbar"><div class="searchbar"><input id="search" type="search" placeholder="Hledat příspěvky…" aria-label="Vyhledávání"><button id="clearSearch" title="Vymazat hledání" aria-label="Vymazat hledání">×</button></div><select id="sort" aria-label="Řazení"><option value="newest">Nejnovější</option><option value="oldest">Nejstarší</option><option value="title">Název</option><option value="rating">Hodnocení</option></select><button id="filtersToggle" aria-controls="filtersPanel" aria-expanded="false">Filtry ▾</button><label>Na stránku <select id="pageSize" aria-label="Počet příspěvků na stránku"></select></label></div>
+<div id="filtersPanel" class="filters" hidden><select id="creator" aria-label="Autor"><option value="">Všichni autoři</option></select><select id="tag" aria-label="Tag"><option value="">Všechny tagy</option></select><select id="mode" aria-label="Oblíbené a skryté"><option value="">Vše</option><option value="favorites">Oblíbené</option><option value="hidden">Skryté</option></select><select id="year" aria-label="Rok"><option value="">Všechny roky</option></select><select id="month" aria-label="Měsíc"><option value="">Všechny měsíce</option></select><label>Od <input id="dateFrom" type="date" aria-label="Od data"></label><label>Do <input id="dateTo" type="date" aria-label="Do data"></label><select id="typeFilter" aria-label="Typ souboru"><option value="">Všechny typy</option><option value="image">Obrázky</option><option value="audio">Audio</option><option value="video">Video</option><option value="file">Přílohy / dokumenty</option><option value="web">HTML / odkaz</option></select><select id="statusFilter" aria-label="Stav archivace"><option value="">Všechny stavy</option><option value="complete">Dokončené</option><option value="incomplete">Nedokončené / nedostupné</option><option value="locked">Uzamčené</option><option value="unavailable">Nedostupné</option><option value="missing">Chybějící soubory</option><option value="mismatch">Poškozené soubory</option></select><select id="ratingFilter" aria-label="Minimální hodnocení"><option value="">Všechna hodnocení</option><option value="1">★ a více</option><option value="2">★★ a více</option><option value="3">★★★ a více</option><option value="4">★★★★ a více</option><option value="5">★★★★★</option></select><select id="layout" aria-label="Zobrazení"><option value="grid">Mřížka</option><option value="list">Seznam</option><option value="mosaic">Mozaika</option><option value="timeline">Časová osa</option></select><label>Náhledy <input id="density" type="range" min="140" max="360" step="10"></label><label><input id="compact" type="checkbox"> Kompaktní</label><label><input id="hideMeta" type="checkbox"> Skrýt údaje</label><label><input id="rememberSort" type="checkbox"> Pamatovat řazení</label><button id="resetFilters">Vymazat filtry</button><button id="resume">Pokračovat v prohlížení</button><button id="prefExport">Export nastavení</button><button id="prefImport">Import nastavení</button><input id="prefFile" type="file" accept=".json,application/json" hidden></div></header>
+<main id="grid" class="grid"></main><button id="moreCards" hidden>Zobrazit další</button><nav class="pager" id="pagination"><button id="pagePrev">◀ Předchozí</button><span id="pageInfo"></span><label>Strana <input id="pageJump" type="number" min="1"></label><button id="pageNext">Další ▶</button></nav><p id="empty" hidden>Žádné odpovídající příspěvky.</p><button id="toTop" title="Nahoru" aria-label="Nahoru">↑</button>
+<div id="detailView" hidden role="dialog" aria-modal="true" aria-label="Detail příspěvku"><div id="detailScroll"><div class="tools"><button id="detailPrev">◀ Předchozí</button><button id="detailNext">Další ▶</button><button id="detailClose">Zpět do galerie ×</button></div><div id="detailBody"></div></div></div>
+<div id="modal" hidden role="dialog" aria-modal="true" aria-label="Prohlížeč médií"><div class="tools"><strong id="slideTitle"></strong><button id="prevPost" title="Předchozí příspěvek">◀◀</button><button id="prev" title="Předchozí obrázek">◀</button><button id="next" title="Další obrázek">▶</button><button id="nextPost" title="Další příspěvek">▶▶</button><button id="minus">−</button><button id="plus">+</button><button id="fit">Přizpůsobit</button><button id="native">100 %</button><button id="full">Celá obrazovka</button><span id="dimensions"></span><label>Interval <input id="interval" type="number" min="1" value="5"></label><button id="play">Prezentace</button><button id="playPost">Jen příspěvek</button><a id="origin" target="_blank" rel="noopener noreferrer">Originál</a><button id="close">Zavřít ×</button></div><div id="stage"></div><div id="slideThumbs" aria-label="Snímky příspěvku"></div></div>
 <script id="catalog" type="application/json">${payload}</script><script>(${galleryRuntime.toString()})();</script></body></html>`;
     }
     function buildDriveCatalog(){
@@ -3493,11 +3676,12 @@
         const entries=Object.values(scope.posts?.[record.id]?.files||{});
         const driveIdFor=p=>entries.some(f=>f.path===p&&!f.done)?undefined:entries.find(f=>f.done&&f.path===p&&validDriveId(f.driveId))?.driveId;
         const statusFor=p=>entries.some(f=>f.path===p&&f.done)?'ok':entries.find(f=>f.path===p&&!f.done)?.integrity||'unknown';
+        const sizeFor=p=>entries.find(f=>f.path===p&&f.done)?.size??null;
         const entry=scope.posts?.[record.id];return {...record,creator:scope.creator,archiveStatus:entry?.complete?'complete':entry?.status||'partial',comments:undefined,
             htmlDriveId:driveIdFor(record.htmlPostPath),htmlStatus:statusFor(record.htmlPostPath),
             htmlPostPath:mapPath(record.htmlPostPath),
-            images:(record.images||[]).filter(f=>validPath(f.relativePath)).map(f=>({...f,relativePath:mapPath(f.relativePath),driveId:driveIdFor(f.relativePath),integrity:statusFor(f.relativePath),archivePath:scope.folder+'/'+f.relativePath,origUrl:undefined})),
-            attachments:(record.attachments||[]).filter(f=>validPath(f.relativePath)).map(f=>({...f,relativePath:mapPath(f.relativePath),driveId:driveIdFor(f.relativePath),integrity:statusFor(f.relativePath),archivePath:scope.folder+'/'+f.relativePath,url:undefined})),
+            images:(record.images||[]).filter(f=>validPath(f.relativePath)).map(f=>({...f,relativePath:mapPath(f.relativePath),driveId:driveIdFor(f.relativePath),integrity:statusFor(f.relativePath),size:sizeFor(f.relativePath),archivePath:scope.folder+'/'+f.relativePath,origUrl:undefined})),
+            attachments:(record.attachments||[]).filter(f=>validPath(f.relativePath)).map(f=>({...f,relativePath:mapPath(f.relativePath),driveId:driveIdFor(f.relativePath),integrity:statusFor(f.relativePath),size:sizeFor(f.relativePath),archivePath:scope.folder+'/'+f.relativePath,url:undefined})),
             url:undefined};
     }
     const embeddedThumbCache=new Map();
