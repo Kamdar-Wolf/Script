@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Patreon Downloader & Offline Gallery
 // @namespace    https://patreon.com/
-// @version      2.5.0
+// @version      2.6.0
 // @description  Stahuje posty, plná rozlišení obrázků, přílohy a vytváří offline HTML galerii s moderním lightboxem ve stylu Patreonu.
 // @author       Kamdar
 // @match        https://www.patreon.com/*
@@ -12,6 +12,7 @@
 // @grant        GM_addStyle
 // @grant        GM_registerMenuCommand
 // @grant        GM_xmlhttpRequest
+// @grant        GM_notification
 // @connect      patreon.com
 // @connect      patreonusercontent.com
 // @connect      script.google.com
@@ -60,7 +61,7 @@
         delayBetweenPosts: 1.5,
         customFolder: '',
         mode: 'sync', keyword: '', tagFilter: '', dateFrom: '', dateTo: '', selectedIds: '',
-        storageTarget: 'local', layout: 'legacy', reorganize: false, retries: 2, dlAV: true, centralGallery: true, compactList: false, galleryEvery: 25, order:'newest', dlComments:true, externalLinks:'ask', galleryPageSize:100
+        storageTarget: 'local', layout: 'legacy', reorganize: false, retries: 2, dlAV: true, centralGallery: true, compactList: false, galleryEvery: 25, order:'newest', dlComments:true, externalLinks:'ask', galleryPageSize:100, notifyDone:false
     });
     const settings=Object.assign({},DEFAULT_SETTINGS,GM_getValue(SETTINGS_KEY,{}));
     let profileCreator='',legacyProfileOwner=GM_getValue('pdl_legacy_profile_owner','');
@@ -87,39 +88,99 @@
 
     // 2.0 – local archive, checkpoint and transfer layer. Never changes the old folder layout by default.
     const ARCHIVE_KEY = 'patreon_archive_v2';
+    const SCOPE_PREFIX='pdl_scope_26:', RUN_PREFIX='pdl-run-26:', SHARED_LOCK='patreon-downloader-archive-v2', ADMISSION_LOCK='pdl-admission-26', LIMIT_KEY='pdl_parallel_limit_26', METRIC_PREFIX='pdl_metric_26:', RATE_PREFIX='pdl_rate_26:';
+    const MAX_PARALLEL=6;
+    let runLease=null,lastMetricAt=0,lastPanelAt=0,sessionPanelBusy=false;
     const MAX_HASH = 256 * 1024 * 1024;
-    let archive = GM_getValue(ARCHIVE_KEY, { schema: 2, scopes: {} });
-    if (!archive || archive.schema !== 2 || !archive.scopes) archive = { schema: 2, scopes: {} };
+    let archive = freshArchive();
     let rootHandle=null,rootId='',rootNeedsPermission=false,rootRestoring=true,activeScope=null,activePost=null,activeRequest=null,activePostId='',activePriorRecord=null;
     let runAbort=null,archiveRelease=null,archiveLockPending=false,externalApproved=null,nextNetworkAt=0;
     const pendingFetches=new Set(),auditCache=new Map();
     const SESSION_ID=globalThis.crypto?.randomUUID?.()||Date.now()+'-'+Math.random().toString(36).slice(2);
-    function freshArchive(){const value=GM_getValue(ARCHIVE_KEY,{schema:2,scopes:{}});return value?.schema===2&&value.scopes&&typeof value.scopes==='object'?value:{schema:2,scopes:{}};}
-    // Protect the complete archive from concurrent writers in another tab.
-    async function acquireArchiveLock(){
-        if(archiveRelease||archiveLockPending)throw new Error('Archiv již používá tato karta.');
-        if(!navigator.locks?.request)throw new Error('Pro bezpečný zápis archivu je nutná podpora Web Locks API. Použij aktuální Edge nebo Chrome.');
-        archiveLockPending=true;
-        try{
-            let release,got;
-            const held=new Promise(resolve=>{release=resolve;});
-            const ready=new Promise((resolve,reject)=>{
-                got=navigator.locks.request('patreon-downloader-archive-v2',{mode:'exclusive',ifAvailable:true},async lock=>{
-                    if(!lock){resolve(false);return;}
-                    resolve(true);await held;
-                });got.catch(reject);
-            });
-            if(!await ready)throw new Error('V jiné kartě už běží archivace nebo kontrola. Nejprve ji ukonči.');
-            archive=freshArchive();
-            archiveRelease=()=>{release();archiveRelease=null;};
-        }finally{archiveLockPending=false;}
+    function scopeStorageKey(key){return SCOPE_PREFIX+encodeURIComponent(key);}
+    function freshArchive(){
+        const value=GM_getValue(ARCHIVE_KEY,{schema:2,scopes:{}});
+        const result={schema:2,scopes:Object.assign(Object.create(null),value?.schema===2&&value.scopes&&typeof value.scopes==='object'?value.scopes:{})};
+        for(const name of GM_listValues()){
+            if(!name.startsWith(SCOPE_PREFIX))continue;
+            try{
+                const key=decodeURIComponent(name.slice(SCOPE_PREFIX.length)),scope=GM_getValue(name,null);
+                if(scope&&scope.posts&&typeof scope.posts==='object'&&typeof scope.creator==='string'&&validPath(scope.folder))result.scopes[key]=scope;
+            }catch{}
+        }
+        return result;
     }
-    function releaseArchiveLock(){archiveRelease?.();}
+    function parallelLimit(){return Math.max(1,Math.min(MAX_PARALLEL,Math.floor(Number(GM_getValue(LIMIT_KEY,3)))||3));}
+    function archiveKey(creator,folder,target){return target==='local'?creator+'|'+folder:target+'|'+creator+'|'+folder;}
+    function lockDescriptor(name){
+        if(!name?.startsWith(RUN_PREFIX))return null;
+        try{const d=JSON.parse(decodeURIComponent(name.slice(RUN_PREFIX.length)));return d&&typeof d.target==='string'&&validPath(d.folder)&&typeof d.id==='string'&&Number.isInteger(d.slot)&&d.slot>=1&&d.slot<=MAX_PARALLEL?d:null;}catch{return null;}
+    }
+    async function heldRuns(){const q=await navigator.locks.query();return (q.held||[]).map(l=>lockDescriptor(l.name)).filter(Boolean);}
+    function pathsOverlap(a,b){
+        const norm=x=>String(x).normalize('NFC').toLowerCase().split('/').map(p=>p.replace(/[. ]+$/g,'')).join('/');
+        a=norm(a);b=norm(b);return a===b||a.startsWith(b+'/')||b.startsWith(a+'/');
+    }
+    async function conflictingDestination(a,b){
+        if(a.target===b.target)return pathsOverlap(a.folder,b.folder);
+        // Two selected local roots can be aliases or nested. Compare registered directory handles;
+        // fail closed if their relationship cannot be established. Distinct Drive pairings also
+        // cannot be proven disjoint without walking the remote folder tree.
+        if(a.target.startsWith('local:')&&b.target.startsWith('local:')){
+            try{
+                const roots=await storedHandle(undefined,false,'roots25')||[],other=roots.find(r=>'local:'+r.id===b.target)?.handle;
+                if(!rootHandle||!other||!rootHandle.resolve||!other.resolve)return true;
+                return await rootHandle.isSameEntry(other)||await rootHandle.resolve(other)!==null||await other.resolve(rootHandle)!==null;
+            }catch{return true;}
+        }
+        return a.target.startsWith('drive:')&&b.target.startsWith('drive:');
+    }
+    async function holdLock(name,mode='exclusive'){
+        let release,request;
+        const held=new Promise(resolve=>{release=resolve;});
+        const ready=new Promise((resolve,reject)=>{
+            request=navigator.locks.request(name,{mode,ifAvailable:true},async lock=>{
+                if(!lock){resolve(false);return;}
+                resolve(true);await held;
+            });request.catch(reject);
+        });
+        if(!await ready)return null;
+        let done=false;
+        return async()=>{if(!done){done=true;release();await request;}};
+    }
+    // Shared legacy gate prevents a 2.5.x tab from writing an old snapshot during 2.6 runs.
+    // Maintenance uses exclusive access; runs use a short admission lock plus a scoped lease.
+    async function acquireArchiveLock(destination=null){
+        if(archiveRelease||archiveLockPending)throw new Error('Archiv již používá tato karta.');
+        if(!navigator.locks?.request||destination&&!navigator.locks.query)throw new Error('Pro bezpečný zápis je nutná podpora Web Locks API. Použij aktuální Edge nebo Chrome.');
+        archiveLockPending=true;
+        let gate=null,lease=null;
+        try{
+            gate=await holdLock(SHARED_LOCK,destination?'shared':'exclusive');
+            if(!gate)throw new Error('Jiná karta provádí údržbu archivu nebo používá starší verzi skriptu. Ukonči ji.');
+            if(destination){
+                await navigator.locks.request(ADMISSION_LOCK,async()=>{
+                    const active=await heldRuns(),limit=parallelLimit();
+                    for(const d of active)if(await conflictingDestination(destination,d))throw new Error('Tento cílový adresář (nebo překrývající se archiv) už používá '+(d.creator||'jiná karta')+'.');
+                    if(active.length>=limit)throw new Error('Limit souběžných galerií: '+active.length+'/'+limit+'. Počkej na dokončení jiné karty nebo uprav společný limit.');
+                    const slot=Array.from({length:MAX_PARALLEL},(_,i)=>i+1).find(n=>!active.some(d=>d.slot===n));
+                    const d={...destination,id:SESSION_ID,slot};
+                    lease=await holdLock(RUN_PREFIX+encodeURIComponent(JSON.stringify(d)));
+                    if(!lease)throw new Error('Nepodařilo se rezervovat archiv.');
+                    runLease=d;lastMetricAt=0;
+                });
+            }
+            archive=freshArchive();
+            archiveRelease=async()=>{const r=lease,g=gate;runLease=null;archiveRelease=null;try{if(r)await r();}finally{await g();}};
+        }catch(e){try{if(lease)await lease();}finally{runLease=null;if(gate)await gate();}throw e;}
+        finally{archiveLockPending=false;}
+    }
+    async function releaseArchiveLock(){if(archiveRelease)await archiveRelease();updateSessionsPanel(true);}
     async function lockedArchive(fn){
         let acquired=false;
         try{await acquireArchiveLock();acquired=true;return await fn();}
         catch(e){addLog(e.message,'error');}
-        finally{if(acquired)releaseArchiveLock();}
+        finally{if(acquired)await releaseArchiveLock();}
     }
     function stopError(){return Object.assign(new Error('Přerušeno uživatelem'),{code:'STOP'});}
     function isAbort(e){return STATE.shouldStop||e?.code==='STOP'||runAbort?.signal.aborted;}
@@ -161,13 +222,13 @@
         }catch{return null;}
     }
     async function driveRequest(options,track=true){
-        if(STATE.isRunning&&!STATE.shouldStop)await networkGate();
+        if((STATE.isRunning&&!STATE.shouldStop)||runLease&&!STATE.isRunning)await networkGate();
         // No cookies; authentication is the private pairing key or temporary upload session.
         return new Promise((resolve,reject)=>{
             let done=false;
             const finish=(ok,result)=>{if(done)return;done=true;if(track)activeRequest=null;ok?resolve(result):reject(new Error(result));};
             try{const req=GM_xmlhttpRequest({...options,anonymous:true,timeout:180000,responseType:'text',
-                onload:r=>finish(true,r),onerror:()=>finish(false,'Google Disk: síťová chyba'),ontimeout:()=>finish(false,'Google Disk: časový limit'),onabort:()=>finish(false,'Google Disk: přerušeno')});
+                onload:r=>{if(r.status===429||r.status===503)httpFailure(r.status,r.responseHeaders);finish(true,r);},onerror:()=>finish(false,'Google Disk: síťová chyba'),ontimeout:()=>finish(false,'Google Disk: časový limit'),onabort:()=>finish(false,'Google Disk: přerušeno')});
                 if(!done&&track)activeRequest=req;
             }catch{finish(false,'Google Disk: požadavek se nepodařilo odeslat');}
         });
@@ -189,7 +250,7 @@
         let r;
         try{
             r=await driveRequest({method:'POST',url:pair.endpoint,headers:{'Content-Type':'text/plain; charset=utf-8'},data:JSON.stringify({...details,action,token:pair.token,rootId:pair.rootId||''})},track);
-        }catch(e){if(/přerušeno/i.test(e.message))throw e;throw new Error('Google Disk: '+e.message.replace(/^Google Disk: /,'')+'. Zkontroluj povolení script.google.com a script.googleusercontent.com ve správci userscriptů.');}
+        }catch(e){if(e.code==='RATE'||isAbort(e)||/přerušeno/i.test(e.message))throw e;throw new Error('Google Disk: '+e.message.replace(/^Google Disk: /,'')+'. Zkontroluj povolení script.google.com a script.googleusercontent.com ve správci userscriptů.');}
         if([301,302,303].includes(r.status)){
             // ContentService may redirect to a one-time Google-hosted response URL.
             // Send a new GET only to that exact Google origin, without the pairing token.
@@ -201,7 +262,8 @@
         let data;
         try{data=JSON.parse(r.responseText||r.response);}catch{throw new Error(driveResponseError(r));}
         if(!data?.ok){
-            if(data?.code==='API_QUOTA')throw statusError('RATE','Google Disk omezil požadavky nebo je vyčerpaná kvóta. Zkus později.',429);
+            if(data?.code==='BUSY'){const e=statusError('BUSY','Google Disk je právě zaneprázdněný.');e.retryAfter=2000;throw e;}
+            if(data?.code==='API_QUOTA'){publishRateDeadline(Date.now()+60000);throw statusError('RATE','Google Disk omezil požadavky nebo je vyčerpaná kvóta. Zkus později.',429);}
             const messages={NOT_SETUP:'Aplikace ještě není inicializovaná. Spusť setupPatreonDrive v editoru.',AUTH:'Neplatný nebo zrušený párovací kód. Spusť setupPatreonDrive a zkopíruj nejnovější celý řádek PDL2.',FOLDER:'Složka není dostupná nebo se změnila. Proveď nové párování.',DUPLICATE:'Duplicitní název na Disku; vyřeš konflikt ručně.',TYPE:'Konflikt názvu se složkou nebo dokumentem Google.',BUSY:'Disk je právě zaneprázdněný.',PATH:'Neplatná cesta.',SIZE:'Neplatná velikost.',BAD_REQUEST:'Neplatný požadavek.',API_DISABLED:'Drive API není povoleno. V Apps Script u Služby klikni + a přidej Drive API v3.',API_AUTH:'Chybí oprávnění k Disku. Spusť setupPatreonDrive, autorizuj Google účet a nasad novou verzi.',API_NOTFOUND:'Cílová složka nebo soubor není dostupný.',API_QUOTA:'Vyčerpána kvóta nebo limit Google Disku.',API:'Chyba Google Drive API / kvóta / oprávnění. Spusť setupPatreonDrive a zkontroluj protokol.',SERVER:'Chyba Apps Scriptu. Ověř poslední spuštění v editoru.'};
             throw new Error('Google Disk: '+(messages[data?.code]||'Párování nebo požadavek selhal. Zkontroluj, zda je nasazena správná verze.'));
         }
@@ -331,7 +393,11 @@
         }
         throw last||new Error('Google Disk: uložení selhalo.');
     }
-    function persistArchive(){GM_setValue(ARCHIVE_KEY,archive);}
+    function persistArchive(){
+        if(runLease){const key=archiveKey(runLease.creator,runLease.folder,runLease.target),scope=archive.scopes[key];if(scope)GM_setValue(scopeStorageKey(key),scope);return;}
+        // Exclusive maintenance/migration. Keep the 2.5 baseline as a read-only fallback.
+        for(const [key,scope] of Object.entries(archive.scopes))GM_setValue(scopeStorageKey(key),scope);
+    }
     const LEGACY_ROOT_KEY='pdl_legacy_root_25';
     function isLocalTarget(target){return target==='local'||String(target).startsWith('local:');}
     function initScope(scope){
@@ -383,7 +449,7 @@
     }
     function safeFolder(raw) { if(String(raw||'').split(/[\\/]/).some(s=>s==='.'||s==='..')||/^[\\/]|^[A-Za-z]:/.test(String(raw||'')))return ''; return String(raw || '').replace(/\\/g,'/').replace(/\/+$/,'').split('/').filter(Boolean).map(sanitizeFileName).join('/'); }
     function scopeFor(creator, folder, target=archiveTarget()) {
-        const key=target==='local'?creator+'|'+folder:target+'|'+creator+'|'+folder;
+        const key=archiveKey(creator,folder,target);
         if(!Object.hasOwn(archive.scopes,key)){
             const legacy=archive.scopes[creator+'|'+folder];
             const mayAdopt=isLocalTarget(target)&&target!=='local'&&rootId&&GM_getValue(LEGACY_ROOT_KEY,'')===rootId&&legacy&&isLocalTarget(legacy.target||'local');
@@ -685,6 +751,10 @@
         }finally{destinationLock=false;if(start&&!STATE.isRunning)start.disabled=false;}
     }
     async function rememberRoot(handle,knownId='',legacyTrusted=false){
+        if(navigator.locks?.request)return navigator.locks.request('pdl-root-registry-26',()=>rememberRootInner(handle,knownId,legacyTrusted));
+        return rememberRootInner(handle,knownId,legacyTrusted);
+    }
+    async function rememberRootInner(handle,knownId='',legacyTrusted=false){
         let roots=[];try{roots=await storedHandle(undefined,false,'roots25')||[];}catch{}
         let id=knownId;
         if(!id)for(const r of roots)try{if(await handle.isSameEntry(r.handle)){id=r.id;break;}}catch{}
@@ -979,9 +1049,31 @@
         const remaining=run.phase==='transfer'&&run.finished?transferSeconds/run.finished*Math.max(0,run.known-run.finished):null;
         const fmt=t=>Math.floor(t/3600)+':'+String(Math.floor(t/60)%60).padStart(2,'0')+':'+String(Math.floor(t)%60).padStart(2,'0');
         const mb=n=>(n/1048576).toFixed(1)+' MB';
+        publishSessionMetric(rate,now);
+        updateSessionsPanel();
         const el=document.getElementById('pdl-metrics');
         if(el)el.textContent=(run.phase==='discovery'?'Index: '+run.known+' nalezeno':run.phase==='audit'?'Kontrola archivu':run.finished+'/'+run.known+' příspěvků')+
             ' | '+run.completed+' hotovo | '+run.skipped+' přeskočeno | '+run.failed+' nedokončeno | '+run.reused+' soub. převzato | '+mb(run.bytes+run.inflight)+' | '+mb(rate)+'/s (průměr) | '+(run.started?fmt(elapsed):'0:00:00')+' | ETA '+(remaining==null?'—':fmt(remaining));
+    }
+    function publishSessionMetric(rate,now=Date.now()){
+        if(!runLease||now-lastMetricAt<1500)return;
+        lastMetricAt=now;
+        GM_setValue(METRIC_PREFIX+runLease.slot,{id:runLease.id,at:now,phase:STATE.isPaused?'paused':run.phase,finished:run.finished,known:run.known,rate:STATE.isPaused?0:rate});
+    }
+    async function updateSessionsPanel(force=false){
+        const el=document.getElementById('pdl-sessions');if(!el||!navigator.locks?.query||sessionPanelBusy)return;
+        const now=Date.now();if(!force&&now-lastPanelAt<3000)return;lastPanelAt=now;sessionPanelBusy=true;
+        try{
+            const active=await heldRuns(),limit=parallelLimit();let total=0;
+            const lines=active.map(d=>{
+                const m=GM_getValue(METRIC_PREFIX+d.slot,null),valid=m?.id===d.id,stale=!valid||now-m.at>15000;
+                if(valid&&!stale&&Number.isFinite(m.rate))total+=Math.max(0,m.rate);
+                return d.creator+' – '+(!valid?'připravuji':stale?'stav neaktualizován (karta může být uspaná)':m.phase==='paused'?'pozastaveno':m.phase==='discovery'?'načítám seznam':m.phase==='audit'?'kontrola archivu':m.finished+'/'+m.known+' příspěvků')+(d.id===SESSION_ID?' (tato karta)':'');
+            });
+            el.textContent='Aktivní galerie: '+active.length+'/'+limit+' · '+(total/1048576).toFixed(1)+' MB/s (součet průměrů)'+(lines.length?'\n'+lines.join('\n'):'');
+            const input=document.getElementById('pdl-parallel-limit');if(input&&document.activeElement!==input)input.value=String(limit);
+        }catch{el.textContent='Přehled souběhu není dostupný.';}
+        finally{sessionPanelBusy=false;}
     }
     function matchFilters(title,tags,date){
         const query=settings.keyword.trim().toLowerCase(),tag=settings.tagFilter.trim().toLowerCase();
@@ -1024,24 +1116,39 @@
     }
     async function waitCancelable(ms){
         const end=Date.now()+Math.max(0,ms);
-        while(Date.now()<end){if(STATE.isRunning&&!await canContinue())throw stopError();await sleep(Math.min(250,end-Date.now()));}
+        if(STATE.isRunning&&!await canContinue())throw stopError();
+        if(Date.now()<end)await deadlineSleep(end-Date.now(),STATE.isRunning?runAbort?.signal:null);
+        if(STATE.isRunning&&!await canContinue())throw stopError();
     }
     function retryAfterMs(value){
         if(!value)return 0;const n=Number(value);
         return Number.isFinite(n)&&n>=0?n*1000:Math.max(0,Date.parse(value)-Date.now())||0;
     }
+    function sharedRateDeadline(){
+        let deadline=nextNetworkAt;
+        for(let i=0;i<=MAX_PARALLEL;i++)deadline=Math.max(deadline,Number(GM_getValue(RATE_PREFIX+i,0))||0);
+        return deadline;
+    }
+    function publishRateDeadline(deadline){
+        const key=RATE_PREFIX+(runLease?.slot||0);
+        nextNetworkAt=Math.max(nextNetworkAt,deadline);
+        GM_setValue(key,Math.max(Number(GM_getValue(key,0))||0,deadline));
+    }
     function httpFailure(status,headers){
         const after=typeof headers?.get==='function'?headers.get('Retry-After'):String(headers||'').match(/^retry-after:\s*([^\r\n]+)/im)?.[1];
         const e=statusError(status===429?'RATE':status===401?'AUTH':status===404||status===410?'UNAVAILABLE':'HTTP','HTTP '+status,status);
         e.retryAfter=retryAfterMs(after);
-        if(status===429||status===503&&e.retryAfter){const delay=e.retryAfter||10000;nextNetworkAt=Math.max(nextNetworkAt,Date.now()+delay);}
+        if(status===429||status===503&&e.retryAfter){const delay=e.retryAfter||10000;publishRateDeadline(Date.now()+delay);}
         return e;
     }
     async function networkGate(){
-        const delay=nextNetworkAt-Date.now();
-        if(delay<=0)return;
-        if(delay>300000)throw statusError('RATE','Server požaduje delší prodlevu; položka zůstává ve frontě.',429);
-        addLog('Omezení serveru: čekám '+Math.ceil(delay/1000)+' s.','warn');await waitCancelable(delay);
+        for(;;){
+            const delay=sharedRateDeadline()-Date.now();
+            if(delay<=0)return;
+            if(delay>300000)throw statusError('RATE','Server požaduje delší prodlevu; položka zůstává ve frontě.',429);
+            addLog('Společné omezení serveru: čekám '+Math.ceil(delay/1000)+' s.','warn');
+            await waitCancelable(delay);
+        }
     }
     async function retryWait(error,attempt){
         if(isAbort(error))throw stopError();
@@ -1137,7 +1244,7 @@
         }catch{return '';}
     }
     const CHECKBOX_IDS={dlImages:'pdl-opt-img',dlAttachments:'pdl-opt-att',dlLinkedPages:'pdl-opt-links',dlPostsHtml:'pdl-opt-post',generateGallery:'pdl-opt-gallery',preferLargeVariants:'pdl-opt-prefer-large'};
-    const PROFILE_CONTROLS=['storageTarget','mode','selectedIds','keyword','tagFilter','dateFrom','dateTo','layout','retries','dlAV','centralGallery','compactList','galleryEvery','order','dlComments','externalLinks','delayBetweenPosts','galleryPageSize'];
+    const PROFILE_CONTROLS=['storageTarget','mode','selectedIds','keyword','tagFilter','dateFrom','dateTo','layout','retries','dlAV','centralGallery','compactList','galleryEvery','order','dlComments','externalLinks','delayBetweenPosts','galleryPageSize','notifyDone'];
     function applyProfileControls(){
         for(const [key,id] of Object.entries(CHECKBOX_IDS)){const el=document.getElementById(id);if(el)el.checked=!!settings[key];}
         for(const key of PROFILE_CONTROLS){const el=document.getElementById('pdl-'+key);if(!el)continue;if(el.type==='checkbox')el.checked=settings[key];else el.value=settings[key];}
@@ -1542,7 +1649,7 @@
                     <div style="display:flex;gap:4px"><input type="date" id="pdl-dateFrom" class="pdl-input" style="min-width:0;width:50%"><input type="date" id="pdl-dateTo" class="pdl-input" style="min-width:0;width:50%"></div>
                     </div></details><details class="pdl-section"><summary>Pokročilé nastavení</summary><div class="pdl-input-group"><label>Struktura nových souborů</label>
                     <select id="pdl-layout" class="pdl-input"><option value="legacy">Původní (podle typu)</option><option value="post">Každý příspěvek zvlášť</option><option value="year">Podle roku a typu</option><option value="flat">Vše v jedné složce</option></select>
-                    <label>Opakování přenosu</label><input id="pdl-retries" class="pdl-input" type="number" min="0" max="4"><label>Prodleva mezi příspěvky (s)</label><input id="pdl-delayBetweenPosts" class="pdl-input" type="number" min="0.5" max="60" step="0.5"><label>Externí odkazy</label><select id="pdl-externalLinks" class="pdl-input"><option value="ask">Povolit až po potvrzení (mimo Patreon)</option><option value="off">Pouze Patreon a jeho CDN</option><option value="allow">HTTPS odkazy (bez přihlášení)</option></select><label class="pdl-checkbox-label"><input id="pdl-dlComments" type="checkbox"> Komentáře včetně dostupných dalších stránek</label><label>Počet položek galerie na stránku</label><input id="pdl-galleryPageSize" class="pdl-input" type="number" min="30" max="200">
+                    <label>Opakování přenosu</label><input id="pdl-retries" class="pdl-input" type="number" min="0" max="4"><label>Prodleva mezi příspěvky (s)</label><input id="pdl-delayBetweenPosts" class="pdl-input" type="number" min="0.5" max="60" step="0.5"><label>Externí odkazy</label><select id="pdl-externalLinks" class="pdl-input"><option value="ask">Povolit až po potvrzení (mimo Patreon)</option><option value="off">Pouze Patreon a jeho CDN</option><option value="allow">HTTPS odkazy (bez přihlášení)</option></select><label class="pdl-checkbox-label"><input id="pdl-dlComments" type="checkbox"> Komentáře včetně dostupných dalších stránek</label><label class="pdl-checkbox-label"><input id="pdl-notifyDone" type="checkbox"> Upozornit na dokončení archivace</label><label>Počet položek galerie na stránku</label><input id="pdl-galleryPageSize" class="pdl-input" type="number" min="30" max="200">
                     <label class="pdl-checkbox-label"><input id="pdl-dlAV" type="checkbox"> Video a audio (přímé soubory)</label>
                     <label>Průběžná galerie – po kolika příspěvcích</label><input id="pdl-galleryEvery" class="pdl-input" type="number" min="1" max="100">
                     <label class="pdl-checkbox-label"><input id="pdl-centralGallery" type="checkbox"> Centrální galerie všech autorů</label>
@@ -1585,6 +1692,7 @@
                 </div>
 
                 <div id="pdl-metrics" style="font-size:11px;color:#b9c1cd;line-height:1.55"></div>
+                <details class="pdl-section"><summary>Souběžná stahování</summary><div id="pdl-sessions" style="font-size:11px;white-space:pre-line;color:#b9c1cd"></div><label>Společný limit galerií (1–6)</label><input id="pdl-parallel-limit" class="pdl-input" type="number" min="1" max="6" step="1"><button class="pdl-btn pdl-btn-secondary" id="pdl-sessions-refresh">Obnovit přehled</button></details>
                 <div class="pdl-actions">
                     <button class="pdl-btn pdl-btn-secondary" id="pdl-audit">Hloubková kontrola</button><button class="pdl-btn pdl-btn-secondary" id="pdl-failures">Chyby a fronta</button>
                     <button class="pdl-btn pdl-btn-secondary" id="pdl-gallery-now">Uložit galerii nyní</button>
@@ -1592,13 +1700,14 @@
                     <button class="pdl-btn pdl-btn-secondary" id="pdl-log-copy">Kopírovat log</button>
                 </div>
                 <div class="pdl-logs" id="pdl-logs">
-                    <div class="pdl-log-line pdl-log-info">[Systém] Skript připraven (v2.5.0). Klikněte na Spustit.</div>
+                    <div class="pdl-log-line pdl-log-info">[Systém] Skript připraven (v2.6.0). Klikněte na Spustit.</div>
                 </div>
             </div>
         `;
 
         document.body.appendChild(hudEl);
-        bindHUDEvents();
+        bindHUDEvents();installLifecycle();updateSessionsPanel(true);
+        setInterval(()=>{if(!document.hidden)updateSessionsPanel();},5000);
     }
 
     function bindHUDEvents() {
@@ -1651,6 +1760,8 @@
             if(el.type==='checkbox') el.checked=settings[key]; else el.value=settings[key];
             el.addEventListener('change',()=>{if(STATE.isRunning||galleryBusy||drivePairBusy||destinationLock){if(el.type==='checkbox')el.checked=settings[key];else el.value=settings[key];return;}settings[key]=el.type==='checkbox'?el.checked:el.type==='number'?Number(el.value):el.value;Object.assign(settings,normalizeSettings(settings));saveSettings();if(key==='compactList')configureCompact();if(key==='storageTarget')displayRoot();});
         }
+        const parallelInput=document.getElementById('pdl-parallel-limit');parallelInput.value=String(parallelLimit());parallelInput.onchange=()=>{GM_setValue(LIMIT_KEY,Math.max(1,Math.min(MAX_PARALLEL,Math.floor(Number(parallelInput.value))||3)));updateSessionsPanel(true);};
+        document.getElementById('pdl-sessions-refresh').onclick=()=>updateSessionsPanel(true);
         document.getElementById('pdl-drive-pair').onclick=pairGoogleDrive;
         document.getElementById('pdl-drive-test').onclick=testGoogleDrive;
         document.getElementById('pdl-drive-unpair').onclick=()=>{
@@ -1766,8 +1877,66 @@
     // =========================================================================
     // 4. POMOCNÉ FUNKCE
     // =========================================================================
-    function sleep(ms) {
-        return new Promise(resolve => setTimeout(resolve, ms));
+    // A single deadline, not a series of short chained timers. Worker is optional: CSP or browser
+    // policy may block it. Main timer + lifecycle events always remain the fallback.
+    let deadlineWorker=null,workerUnavailable=false,deadlineId=0;
+    const deadlineWaits=new Map(),pauseWaiters=new Set();
+    function stopDeadlineWorker(){
+        if(deadlineWorker){deadlineWorker.terminate();deadlineWorker=null;}
+    }
+    function getDeadlineWorker(){
+        if(deadlineWorker||workerUnavailable)return deadlineWorker;
+        let url;
+        try{
+            if(typeof Worker!=='function'||typeof URL.createObjectURL!=='function')return null;
+            url=URL.createObjectURL(new Blob(["const timers=new Map();onmessage=e=>{const {id,ms,cancel}=e.data;if(cancel){clearTimeout(timers.get(id));timers.delete(id);return;}timers.set(id,setTimeout(()=>{timers.delete(id);postMessage(id)},ms))}"],{type:'text/javascript'}));
+            const w=new Worker(url);deadlineWorker=w;
+            w.onmessage=e=>deadlineWaits.get(e.data)?.check();
+            w.onerror=e=>{e.preventDefault?.();workerUnavailable=true;stopDeadlineWorker();};
+            return w;
+        }catch{workerUnavailable=true;return null;}
+        finally{if(url)URL.revokeObjectURL(url);}
+    }
+    function deadlineSleep(ms,signal=null){
+        if(signal?.aborted)return Promise.reject(stopError());
+        const due=Date.now()+Math.max(0,Number(ms)||0),id=++deadlineId;
+        if(due<=Date.now())return Promise.resolve();
+        return new Promise((resolve,reject)=>{
+            let timer,finished=false;
+            const worker=STATE.isRunning?getDeadlineWorker():null;
+            const finish=(error=null)=>{
+                if(finished)return;finished=true;clearTimeout(timer);deadlineWaits.delete(id);
+                signal?.removeEventListener('abort',cancel);
+                try{worker?.postMessage({id,cancel:true});}catch{}
+                error?reject(error):resolve();
+            };
+            const cancel=()=>finish(stopError());
+            const check=()=>{if(Date.now()>=due)finish();};
+            deadlineWaits.set(id,{check});signal?.addEventListener('abort',cancel,{once:true});
+            const mainTick=()=>{check();if(!finished)timer=setTimeout(mainTick,Math.max(1,due-Date.now()));};
+            timer=setTimeout(mainTick,Math.max(1,due-Date.now()));
+            try{worker?.postMessage({id,ms:Math.max(1,due-Date.now())});}catch{}
+        });
+    }
+    function sleep(ms){return deadlineSleep(ms);}
+    function wakePauseWaiters(){for(const fn of [...pauseWaiters])fn();}
+    function checkDeadlines(){for(const item of [...deadlineWaits.values()])item.check();}
+    let hiddenAt=0,lastLifecycleNotice=0;
+    function handleLifecycle(){
+        checkDeadlines();wakePauseWaiters();
+        const now=Date.now();
+        if(document.hidden){if(!hiddenAt)hiddenAt=now;return;}
+        if(STATE.isRunning&&hiddenAt&&now-hiddenAt>5000&&now-lastLifecycleNotice>5000){
+            addLog('Karta opět aktivní po '+Math.round((now-hiddenAt)/1000)+' s. Čekání a uložená fronta pokračují; případné omezení prohlížeče nelze obejít.','info');lastLifecycleNotice=now;
+        }
+        hiddenAt=0;updateSessionsPanel(true);
+    }
+    function installLifecycle(){
+        document.addEventListener('visibilitychange',handleLifecycle);
+        document.addEventListener('freeze',()=>{if(STATE.isRunning){persistArchive();addLog('Prohlížeč uspává kartu; stav je uložen.','warn');}});
+        document.addEventListener('resume',handleLifecycle);
+        window.addEventListener('pageshow',handleLifecycle);
+        window.addEventListener('online',handleLifecycle);
     }
 
     function sanitizeFileName(name) {
@@ -2133,14 +2302,17 @@
     async function startScraping(){
         if(STATE.isRunning||galleryBusy||drivePairBusy||destinationLock||rootRestoring)return;
         let acquired=false,syncTimer=null;
+        const initialURL=location.href;
         destinationLock=true;
         try{
-            await acquireArchiveLock();acquired=true;
             activeScope=null;activePost=null;activePostId='';activePriorRecord=null;
             getCreatorInfo();
             if(!STATE.creatorName||!validPath(STATE.baseFolder))throw new Error('Otevři konkrétního autora a zadej platnou relativní složku.');
             if(settings.dateFrom&&settings.dateTo&&settings.dateFrom>settings.dateTo)throw new Error('Datum od musí být před datem do.');
+            if(driveEnabled()){if(!validDrivePair(drivePair))throw new Error('Nejdřív spáruj Google Disk.');}else await assertLocalReady();
+            await acquireArchiveLock({creator:STATE.creatorName,folder:STATE.baseFolder,target:archiveTarget()});acquired=true;
             if(driveEnabled())await assertDriveReady();else await assertLocalReady(STATE.baseFolder);
+            if(location.href!==initialURL)throw new Error('Během přípravy se změnila stránka. Spusť archivaci znovu u požadovaného autora.');
             STATE.isRunning=true;STATE.isPaused=false;STATE.shouldStop=false;runAbort=new AbortController();externalApproved=null;nextNetworkAt=0;
             destinationLock=false;
             STATE.processedInCurrentSession.clear();Object.keys(STATE.stats).forEach(k=>STATE.stats[k]=0);
@@ -2200,7 +2372,7 @@
             if(!isAbort(e)){STATE.stats.errors++;addLog(e.message,'error');STATE.shouldStop=true;}
         }finally{
             destinationLock=false;clearInterval(syncTimer);
-            try{if(STATE.isRunning)await finishScraping();}finally{if(acquired)releaseArchiveLock();}
+            try{if(STATE.isRunning)await finishScraping();}finally{stopDeadlineWorker();if(acquired)await releaseArchiveLock();}
         }
     }
     function pauseScraping(){
@@ -2209,12 +2381,12 @@
         updateHUDStatus('Pozastaveno');addLog('Stahování pozastaveno.','warn');
     }
     function resumeScraping(){
-        STATE.isPaused=false;if(run.pausedAt){run.pausedMs+=Date.now()-run.pausedAt;run.pausedAt=0;}
+        STATE.isPaused=false;wakePauseWaiters();if(run.pausedAt){run.pausedMs+=Date.now()-run.pausedAt;run.pausedAt=0;}
         document.getElementById('pdl-btn-start').disabled=true;document.getElementById('pdl-btn-pause').disabled=false;
         updateHUDStatus('Pokračuji…');addLog('Stahování obnoveno.','info');
     }
     function stopScraping(){
-        STATE.shouldStop=true;STATE.isPaused=false;runAbort?.abort();
+        STATE.shouldStop=true;STATE.isPaused=false;runAbort?.abort();wakePauseWaiters();
         for(const ctrl of pendingFetches)ctrl.abort();
         try{activeRequest?.abort?.();}catch{}
         updateHUDStatus('Zastavuji proces…');addLog('Zastavování, evidence souborů zůstane uložena.','warn');
@@ -2234,6 +2406,7 @@
             const pending=activeScope?.pending?.length||0,errors=Object.keys(activeScope?.failures||{}).length;
             updateHUDStatus(STATE.shouldStop?'Zastaveno – fronta uložena':!run.known?'Fronta je prázdná':(pending||errors||STATE.stats.errors)?'Dokončeno s výhradami – čeká '+pending+', chyby '+errors:'Hotovo!',STATE.shouldStop?null:run.known?100:0);
             addLog('Dokončeno '+run.completed+'; přeskočeno '+run.skipped+'; nedokončeno '+run.failed+'; čeká '+pending+'; evidované chyby '+errors,errors||STATE.stats.errors?'warn':'success');
+            if(settings.notifyDone&&!STATE.shouldStop&&run.known&&typeof GM_notification==='function')try{GM_notification({title:'Patreon Downloader',text:STATE.creatorName+': '+run.completed+' hotovo, '+pending+' čeká, '+errors+' chyb.',timeout:8000});}catch{}
             run.phase='idle';downloadMetrics();
         }
     }
@@ -2527,7 +2700,7 @@
     }
 
     async function canContinue() {
-        while (STATE.isPaused && !STATE.shouldStop) await sleep(250);
+        while(STATE.isPaused&&!STATE.shouldStop)await new Promise(resolve=>{const wake=()=>{pauseWaiters.delete(wake);runAbort?.signal.removeEventListener('abort',wake);resolve();};pauseWaiters.add(wake);runAbort?.signal.addEventListener('abort',wake,{once:true});if(!STATE.isPaused||STATE.shouldStop||runAbort?.signal.aborted)wake();});
         return !STATE.shouldStop;
     }
 
@@ -3375,18 +3548,25 @@
         result=await saveArchiveText(buildGallery(STATE.creatorName,own,cloud,diagnostic),STATE.baseFolder+'/gallery.html');
         if(!result.ok)throw new Error('Zápis vlastní galerie selhal: '+(result.error||'neznámá chyba'));
         if(!settings.centralGallery)return true;
-        if(!cloud&&GM_getValue(LEGACY_ROOT_KEY,'')===rootId&&typeof GM_listValues==='function')for(const k of GM_listValues()){
-            const m=k.match(/^patreon_catalog_(.+)_(Patreon\/[^/]+)$/);if(!m)continue;
-            const catalog=GM_getValue(k,[]);if(Array.isArray(catalog))migrateCatalog(scopeFor(m[1],m[2],archiveTarget()),catalog);
-        }
-        persistArchive();
-        const all=Object.values(archive.scopes).filter(s=>validPath(s.folder)&&s.target===archiveTarget()).flatMap(scope=>Object.values(scope.posts).filter(p=>p.record).map(p=>galleryRecord(p.record,scope,true)));
-        const embedded=new Map(own.flatMap(p=>[...p.images,...p.attachments]).filter(f=>f.embeddedThumb).map(f=>[f.archivePath,f.embeddedThumb]));
-        for(const p of all)for(const f of [...p.images,...p.attachments])if(embedded.has(f.archivePath))f.embeddedThumb=embedded.get(f.archivePath);
-        if(STATE.isRunning&&STATE.shouldStop)return false;
-        result=await saveArchiveText(buildGallery('Patreon – všichni autoři',all,cloud,diagnostic),'Patreon-gallery.html');
-        if(!result.ok)throw new Error('Zápis centrální galerie selhal: '+(result.error||'neznámá chyba'));
-        return true;
+        // Serialize only the central output, never the downloads. Snapshot AFTER acquiring the lock.
+        return navigator.locks.request('pdl-central-26:'+archiveTarget(),async()=>{
+            if(STATE.isRunning&&STATE.shouldStop)return false;
+            persistArchive();
+            const combined=freshArchive();
+            // Legacy catalog fallback is read-only while other scopes are in use.
+            if(!cloud&&GM_getValue(LEGACY_ROOT_KEY,'')===rootId)for(const k of GM_listValues()){
+                const m=k.match(/^patreon_catalog_(.+)_(Patreon\/[^/]+)$/);if(!m)continue;
+                const catalog=GM_getValue(k,[]),key=archiveKey(m[1],m[2],archiveTarget());
+                if(!combined.scopes[key]&&Array.isArray(catalog)){const scope={creator:m[1],folder:m[2],target:archiveTarget(),posts:{}};migrateCatalog(scope,catalog);combined.scopes[key]=scope;}
+            }
+            const all=Object.values(combined.scopes).filter(s=>validPath(s.folder)&&s.target===archiveTarget()).flatMap(scope=>Object.values(scope.posts).filter(p=>p.record).map(p=>galleryRecord(p.record,scope,true)));
+            const embedded=new Map(own.flatMap(p=>[...p.images,...p.attachments]).filter(f=>f.embeddedThumb).map(f=>[f.archivePath,f.embeddedThumb]));
+            for(const p of all)for(const f of [...p.images,...p.attachments])if(embedded.has(f.archivePath))f.embeddedThumb=embedded.get(f.archivePath);
+            if(STATE.isRunning&&STATE.shouldStop)return false;
+            const central=await saveArchiveText(buildGallery('Patreon – všichni autoři',all,cloud,diagnostic),'Patreon-gallery.html');
+            if(!central.ok)throw new Error('Zápis centrální galerie selhal: '+(central.error||'neznámá chyba'));
+            return true;
+        });
     }
 
     function escapeHtml(str) {
